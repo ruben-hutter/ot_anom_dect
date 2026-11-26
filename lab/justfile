@@ -1,35 +1,76 @@
-# ot-anom lab — mini OT network in containerlab: one PLC with a simulated
-# process, one HMI/SCADA poller, rare operator writes, and pcap capture.
-# The traffic this generates is the "normal" baseline for anomaly detection.
+# ot-anom lab — mini OT network in containerlab: 10 PLCs with individual
+# process profiles, 4 pollers (2 HMIs, SCADA, historian), 2 operator
+# consoles, pcap capture. The traffic this generates is the "normal"
+# baseline for anomaly detection.
+#
+# No node name is hardcoded here: every loop is generated from the fleet
+# definition in gen_topology.py (which also emits clab-ot-anom.clab.yml).
+
+# fleet facts (from the generator — the single source of truth)
+tpl := 'clab-ot-anom.clab.yml'
+image := 'ot-anom-node:latest'
+plcs := `python3 gen_topology.py --names plc`
+masters := `python3 gen_topology.py --names master`
+n_nodes := `python3 gen_topology.py --names all | wc -w`
 
 # list available recipes
 default:
     @just --list
 
-# (first run installs python3-pymodbus + tcpdump in the nodes, ~1 min)
-# deploy the lab (PLC + process sim, HMI / operator console) and start the PLC
+# build the fleet node image (debian + pymodbus + tcpdump); `up` does this
+# automatically when the image is missing
+image:
+    docker build -t {{image}} -f node.Dockerfile .
+
+# deploy the lab ({{n_nodes}} OT devices; PLC sims auto-start via topology exec)
 up:
-    clab dep -t clab-ot-anom.clab.yml
-    docker exec clab-ot-anom-modbus-server sh -c 'apt-get update -qq && apt-get install -y -qq python3-pymodbus tcpdump >/dev/null'
-    docker exec clab-ot-anom-modbus-master sh -c 'apt-get update -qq && apt-get install -y -qq python3-pymodbus >/dev/null'
-    docker exec -d clab-ot-anom-modbus-server sh -c 'python3 /opt/modbus/server.py >/tmp/modbus-server.log 2>&1'
-    @echo "lab is up. try: just hello | just run | just sp | just capture"
+    docker image inspect {{image}} >/dev/null 2>&1 || {{just_executable()}} image
+    clab dep -t {{tpl}}
+    @echo "lab is up: {{n_nodes}} OT devices, PLC sims running. try: just hello | just run | just sp | just capture"
 
-# smoke test: FC6 setpoint write + FC4/FC3 read-back + server log
+# smoke test every PLC: operator setpoint write (FC6) + read-back (FC4/FC3)
 hello:
-    docker exec clab-ot-anom-modbus-master python3 /opt/modbus/op.py modbus-server 240
-    @echo "--- modbus-server saw: ---"
-    docker exec clab-ot-anom-modbus-server sh -c 'grep -E "slave up|seeded|sim:|applied|served" /tmp/modbus-server.log'
+    #!/bin/sh
+    set -e
+    fail=0
+    for plc in {{plcs}}; do
+      printf '== %s\n' "$plc"
+      out=$(docker exec clab-ot-anom-op-1 python3 /opt/modbus/op.py "$plc" 240) || fail=1
+      printf '%s\n' "$out" | sed 's/^/   /'
+      if printf '%s\n' "$out" | grep -q FAILED; then fail=1; fi
+    done
+    if [ "$fail" != 0 ]; then echo "hello: at least one PLC failed"; exit 1; fi
+    echo "--- plc-01 server log saw: ---"
+    docker exec clab-ot-anom-plc-01 sh -c 'grep -E "slave up|seeded|sim:|applied|served" /tmp/modbus-server.log | head -8'
 
-# run the HMI/SCADA poller for secs, then tail the server log
+# start every fleet poller for secs, then show excerpts across the fleet
 run secs='30':
-    docker exec clab-ot-anom-modbus-master python3 /opt/modbus/master.py modbus-server --duration {{secs}}
-    @echo "--- modbus-server saw (last 15 requests): ---"
-    docker exec clab-ot-anom-modbus-server sh -c 'tail -15 /tmp/modbus-server.log'
+    #!/bin/sh
+    set -e
+    {{just_executable()}} pollers {{secs}}
+    echo "fleet scanning for {{secs}}s ..."
+    sleep {{secs}}
+    sleep 2
+    for m in {{masters}}; do
+      echo "--- $m poller (last 3 lines) ---"
+      docker exec "clab-ot-anom-$m" sh -c 'tail -3 /tmp/poller.log'
+    done
+    echo "--- plc-01 saw (last 10 requests) ---"
+    docker exec clab-ot-anom-plc-01 sh -c 'tail -10 /tmp/modbus-server.log'
+
+# (re)start every PLC sim process — normally auto-started by the topology
+# exec lines at deploy; use this after killing one manually
+servers:
+    #!/bin/sh
+    python3 gen_topology.py --plc-cmds | while IFS='|' read -r name cmd; do
+      docker exec -d "clab-ot-anom-$name" sh -c "$cmd"
+      echo "started $name"
+    done
 
 # operator action: FC6 write of hr[0] setpoint in tenths of °C
-sp tenths='250':
-    docker exec clab-ot-anom-modbus-master python3 /opt/modbus/op.py modbus-server {{tenths}}
+# e.g. `just sp 300 plc-07 op-2`
+sp tenths='250' plc='plc-01' op='op-1':
+    docker exec clab-ot-anom-{{op}} python3 /opt/modbus/op.py {{plc}} {{tenths}}
 
 # ---- offline data pipeline (host-side scripts, no lab needed) ----
 
@@ -67,23 +108,58 @@ sim-all hours='0.5':
     print(pd.DataFrame({k: f[cols].mean() for k, f in frames.items()}).round(3).to_string())
     EOF
 
-# capture secs of port-502 traffic on the server node into lab/data/
+# capture secs of port-502 traffic on ALL PLCs into lab/data/
+# (per-PLC pcaps in data/capture-<ts>/, merged fleet view in data/capture-<ts>.pcap)
 capture secs='30':
     #!/bin/sh
-    # server-endpoint capture sees all of the PLC's own traffic; a true
-    # passive tap node is a later step.
     set -e
     ts=$(date +%Y%m%d-%H%M%S)
-    docker exec -d clab-ot-anom-modbus-server tcpdump -i eth0 -U -w /tmp/capture.pcap tcp port 502
+    dir=data/capture-$ts
+    mkdir -p "$dir"
+    for plc in {{plcs}}; do
+      docker exec -d "clab-ot-anom-$plc" tcpdump -i eth0 -U -w /tmp/capture.pcap tcp port 502
+    done
     sleep 1
-    docker exec clab-ot-anom-modbus-master python3 /opt/modbus/master.py modbus-server --duration {{secs}}
+    {{just_executable()}} pollers {{secs}}
+    sleep {{secs}}
     sleep 1
-    docker exec clab-ot-anom-modbus-server sh -c 'kill $(pidof tcpdump) 2>/dev/null || true'
+    for plc in {{plcs}}; do
+      docker exec "clab-ot-anom-$plc" sh -c 'kill $(pidof tcpdump) 2>/dev/null || true'
+    done
     sleep 1
-    mkdir -p data
-    docker cp clab-ot-anom-modbus-server:/tmp/capture.pcap data/capture-$ts.pcap
-    echo "captured lab/data/capture-$ts.pcap — inspect on the host: tshark -r lab/data/capture-$ts.pcap -Y mbtcp"
+    for plc in {{plcs}}; do
+      docker cp "clab-ot-anom-$plc:/tmp/capture.pcap" "$dir/$plc.pcap"
+    done
+    if command -v mergecap >/dev/null 2>&1; then
+      mergecap -w "data/capture-$ts.pcap" "$dir"/*.pcap
+      echo "captured data/capture-$ts.pcap (merged fleet view) + per-PLC pcaps in $dir/"
+      echo "featurize: just featurize-pcap data/capture-*.pcap data/windows-fleet.csv"
+    else
+      echo "captured per-PLC pcaps in $dir/ (mergecap not on PATH)"
+      echo "featurize: just featurize-pcap '$dir/*.pcap' data/windows-fleet.csv"
+    fi
 
 # tear the lab down
 down:
-    clab des -t clab-ot-anom.clab.yml -c
+    clab des -t {{tpl}} -c
+
+# start all fleet pollers in the background (used by `run` and `capture`)
+[private]
+pollers secs='30':
+    #!/bin/sh
+    python3 gen_topology.py --masters | while IFS='|' read -r name interval targets; do
+      docker exec -d "clab-ot-anom-$name" sh -c "python3 /opt/modbus/master.py --targets '$targets' --interval '$interval' --duration {{secs}} >/tmp/poller.log 2>&1"
+      echo "started poller $name (every ${interval}s -> $targets)"
+    done
+
+# run all offline selftests (generator, simulator, featurizer, detector)
+check:
+    python3 gen_topology.py --selftest
+    python3 simulate.py --selftest
+    python3 featurize.py --selftest
+    python3 detect_kmeans.py --selftest
+
+# regenerate clab-ot-anom.clab.yml from gen_topology.py (fleet definition)
+topology:
+    python3 gen_topology.py --out {{tpl}}
+    @echo "regenerated {{tpl}} — commit it if the fleet changed"

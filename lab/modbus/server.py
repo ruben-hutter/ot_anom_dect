@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Modbus TCP slave for the mini OT network lab: PLC + simulated process.
+"""Modbus TCP slave for the ot-anom OT lab: PLC + simulated process.
 
-Emulates a small temperature-control PLC:
+Emulates a temperature-control PLC (defaults match the original 1-node lab):
 
     register map (unit id 1)
     -------------------------------------------------------------
@@ -20,6 +20,12 @@ The thread updates the input registers DIRECTLY on the data block, bypassing
 LoggingSlaveContext, so the server log stays wire-traffic-only: `served` /
 `applied` lines are emitted exclusively for real Modbus requests.
 
+Every process parameter is a CLI flag so the fleet generator
+(lab/gen_topology.py) can give each PLC its own dynamics — different
+ambient/setpoint/heater/loss/noise/tick — instead of N copies of the same
+conversation. Bare `python3 server.py` behaves exactly like the original
+single-PLC lab.
+
 pymodbus serves one unit id (1).
 """
 import logging
@@ -28,7 +34,9 @@ import logging
 # request log below (plain print, so nothing can swallow it).
 logging.disable(logging.CRITICAL)
 
+import argparse  # noqa: E402
 import random  # noqa: E402
+import socket  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 
@@ -39,7 +47,7 @@ from pymodbus.datastore import (  # noqa: E402
 )
 from pymodbus.server import StartTcpServer  # noqa: E402
 
-# --- process simulation constants (temperatures in tenths of °C) ---
+# --- process simulation defaults (temperatures in tenths of °C) ---
 AMBIENT = 200      # ambient temperature 20.0 °C; PV starts here
 SP_DEFAULT = 250   # default setpoint 25.0 °C (hr[0] before an operator writes it)
 HEAT_GAIN = 3      # heater contribution per tick
@@ -65,9 +73,11 @@ REGISTERS = 1000
 # works directly on the blocks, so it must apply the same shift.
 DATASTORE_ADDR = 1
 
+NAME = "plc"  # node name for log lines (set from --name / hostname)
+
 
 def out(msg: str) -> None:
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    print(f"[{time.strftime('%H:%M:%S')}] {NAME}: {msg}", flush=True)
 
 
 class LoggingSlaveContext(ModbusSlaveContext):
@@ -89,26 +99,27 @@ class LoggingSlaveContext(ModbusSlaveContext):
         out(f"applied {fc} addr={address} values={list(values)}")
 
 
-def build_context():
+def build_context(registers=REGISTERS, ambient=AMBIENT, sp_default=SP_DEFAULT):
     """Build the datastore; return (context, ir_block, hr_block).
 
     The raw blocks are returned so the simulation thread can read/write them
     without producing log lines (the blocks are the same objects the logging
     context wraps, so wire reads see the sim's updates).
     """
-    di_block = ModbusSequentialDataBlock(0, [0] * REGISTERS)
-    co_block = ModbusSequentialDataBlock(0, [0] * REGISTERS)
-    hr_block = ModbusSequentialDataBlock(0, [0] * REGISTERS)
-    ir_block = ModbusSequentialDataBlock(0, [0] * REGISTERS)
+    di_block = ModbusSequentialDataBlock(0, [0] * registers)
+    co_block = ModbusSequentialDataBlock(0, [0] * registers)
+    hr_block = ModbusSequentialDataBlock(0, [0] * registers)
+    ir_block = ModbusSequentialDataBlock(0, [0] * registers)
     # seed directly on the raw blocks (wire ir[0]/hr[0] == block addr 1,
     # see DATASTORE_ADDR): PV at ambient, heater off, setpoint at default
-    ir_block.setValues(DATASTORE_ADDR, [AMBIENT, 0])
-    hr_block.setValues(DATASTORE_ADDR, [SP_DEFAULT])
+    ir_block.setValues(DATASTORE_ADDR, [ambient, 0])
+    hr_block.setValues(DATASTORE_ADDR, [sp_default])
     store = LoggingSlaveContext(di=di_block, co=co_block, hr=hr_block, ir=ir_block)
     return ModbusServerContext(slaves=store, single=True), ir_block, hr_block
 
 
-def run_process(ir_block, hr_block) -> None:
+def run_process(ir_block, hr_block, ambient=AMBIENT, heat_gain=HEAT_GAIN,
+                loss=LOSS, hysteresis=HYSTERESIS, noise=NOISE, tick=TICK) -> None:
     """~1 Hz heated-loop simulation: thermostat + first-order physics.
 
     Writes go straight to the data blocks (not the logging context) so the
@@ -116,38 +127,70 @@ def run_process(ir_block, hr_block) -> None:
     atomic enough here: wire reads see either the previous or the new state,
     never a torn one that matters at 1 Hz.
     """
-    pv = AMBIENT
+    pv = ambient
     heater = False
     while True:
         sp = hr_block.getValues(DATASTORE_ADDR, 1)[0]
-        delta = LOSS * (AMBIENT - pv) + (HEAT_GAIN if heater else 0.0)
-        delta += random.randint(-NOISE, NOISE)
+        delta = loss * (ambient - pv) + (heat_gain if heater else 0.0)
+        delta += random.randint(-noise, noise)
         # registers are 16-bit: clamp so a silly setpoint can't overflow
         pv = int(min(65535, max(0, pv + round(delta))))
         # thermostat with hysteresis around the operator-set setpoint
         if heater:
-            if pv >= sp + HYSTERESIS:
+            if pv >= sp + hysteresis:
                 heater = False
-        elif pv < sp - HYSTERESIS:
+        elif pv < sp - hysteresis:
             heater = True
         ir_block.setValues(DATASTORE_ADDR, [pv, int(heater)])
-        time.sleep(TICK)
+        time.sleep(tick)
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(
+        description="Modbus TCP PLC: slave + heated-loop process simulation")
+    ap.add_argument("--name", default=socket.gethostname(),
+                    help="node name for log lines (default: container hostname)")
+    ap.add_argument("--ambient", type=int, default=AMBIENT,
+                    help="ambient temperature, tenths of °C (default 200)")
+    ap.add_argument("--sp", type=int, default=SP_DEFAULT,
+                    help="initial setpoint hr[0], tenths of °C (default 250)")
+    ap.add_argument("--heat-gain", type=float, default=HEAT_GAIN,
+                    help="heater contribution per tick (default 3)")
+    ap.add_argument("--loss", type=float, default=LOSS,
+                    help="fraction of (ambient-PV) lost per tick (default 0.02)")
+    ap.add_argument("--hysteresis", type=int, default=HYSTERESIS,
+                    help="thermostat band ± tenths of °C (default 10)")
+    ap.add_argument("--noise", type=int, default=NOISE,
+                    help="± noise per tick, tenths of °C (default 2)")
+    ap.add_argument("--tick", type=float, default=TICK,
+                    help="simulation tick seconds (default 1.0)")
+    ap.add_argument("--registers", type=int, default=REGISTERS,
+                    help="registers per data space (default 1000)")
+    return ap.parse_args()
 
 
 def main() -> None:
-    out(f"Modbus TCP slave up on 0.0.0.0:502 (unit id 1), {REGISTERS} registers/space")
-    context, ir_block, hr_block = build_context()
+    global NAME
+    a = parse_args()
+    NAME = a.name
+    out(f"Modbus TCP slave up on 0.0.0.0:502 (unit id 1), {a.registers} registers/space")
+    context, ir_block, hr_block = build_context(
+        registers=a.registers, ambient=a.ambient, sp_default=a.sp)
     out(
-        f"seeded: ir[0]=PV (tenths C, starts {AMBIENT / 10:.1f} C), "
-        f"ir[1]=heater (0/1), hr[0]=setpoint ({SP_DEFAULT / 10:.1f} C)"
+        f"seeded: ir[0]=PV (tenths C, starts {a.ambient / 10:.1f} C), "
+        f"ir[1]=heater (0/1), hr[0]=setpoint ({a.sp / 10:.1f} C)"
     )
     sim = threading.Thread(
-        target=run_process, args=(ir_block, hr_block), name="process-sim", daemon=True
+        target=run_process,
+        args=(ir_block, hr_block),
+        kwargs=dict(ambient=a.ambient, heat_gain=a.heat_gain, loss=a.loss,
+                    hysteresis=a.hysteresis, noise=a.noise, tick=a.tick),
+        name="process-sim", daemon=True,
     )
     sim.start()
     out(
-        f"sim: process simulation running ({TICK:.0f} Hz tick, "
-        f"ambient {AMBIENT / 10:.1f} C, hysteresis ±{HYSTERESIS / 10:.1f} C)"
+        f"sim: process simulation running ({1 / a.tick:.1f} Hz tick, "
+        f"ambient {a.ambient / 10:.1f} C, hysteresis ±{a.hysteresis / 10:.1f} C)"
     )
     StartTcpServer(context=context, address=("0.0.0.0", 502))
 

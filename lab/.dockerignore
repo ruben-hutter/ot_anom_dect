@@ -1,0 +1,5 @@
+# keep the node image build context tiny (and captures out of it)
+data/
+clab-ot-anom/
+__pycache__/
+*.pyc
