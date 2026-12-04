@@ -1,6 +1,41 @@
 {
   "nodes": {
+    "containerlab": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1793995865,
+        "narHash": "sha256-C8QWGPY/5HL3/VjomkhRRl3K4M1VrAZe1z52CL8FVlU=",
+        "owner": "srl-labs",
+        "repo": "containerlab",
+        "rev": "fb20edd45b648cf6ae17aa2d90e5f30450bd43a1",
+        "type": "github"
+      },
+      "original": {
+        "owner": "srl-labs",
+        "ref": "v0.83.0",
+        "repo": "containerlab",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
+      "locked": {
+        "lastModified": 1793341285,
+        "narHash": "sha256-Y1CiZ4SoBUjLQyQM/pY+rS2dXD3CHLPstF0lmOc73D4=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "1c89083e451e891152365b799595cf7790a43325",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_2": {
       "locked": {
         "lastModified": 1767313136,
         "narHash": "sha256-16KkgfdYqjaeRGBaYsNrhPRRENs0qzkQVUooNHtoy2w=",
@@ -18,7 +53,8 @@
     },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs"
+        "containerlab": "containerlab",
+        "nixpkgs": "nixpkgs_2"
       }
     }
   },
