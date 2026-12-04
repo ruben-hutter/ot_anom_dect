@@ -32,7 +32,8 @@ scenarios) and window features. Details: `lab/README.md`.
 | `lab/simulate.py` | **offline** fleet-shaped traffic simulator → `events.jsonl` (pinned contract): the 4 pollers scan their target lists in fixed-period bursts, normal + 5 anomaly scenarios, deterministic per `--seed` |
 | `lab/featurize.py` | **offline** featurizer → `windows.csv` (pinned schema) from `events.jsonl` and/or pcaps (host-side tshark) |
 | `lab/detect_kmeans.py` | **offline** one-class k-means detector → `alerts CSV` (`window_id,score,alert`); train on a normal reference (`--train-file`) or on the head of the input; `--selftest` included |
-| `reports/` | results report with plots (`results-kmeans.md`), detector method doc (`detect-kmeans.md`), plot script |
+| `lab/benchmark.py` | **offline** three-way detector benchmark (k-means vs Isolation Forest vs EWMA): one labeled timeline, identical split for all detectors → `reports/results-benchmark.md` + plots |
+| `reports/` | results reports with plots (`results-kmeans.md`, `results-benchmark.md`), detector method docs (`detect-*.md`), plot scripts |
 | `docs/primer-modbus-kmeans.md` | **read this**: Modbus TCP + k-means onboarding for this project |
 | `flake.nix` + `flake.lock` + `.envrc` | reproducible dev shell (nix + direnv) |
 
@@ -51,6 +52,15 @@ storm) at a **1.7% alert rate on normal** traffic; the simulator's normal
 magnitudes now land in the fleet-capture ballpark (multi-master scan
 bursts, not the old 1-PLC heartbeat). Tables, plots and one-command
 reproduction: [`reports/results-kmeans.md`](reports/results-kmeans.md).
+
+**Three-way benchmark** (`cd lab && just benchmark`): k-means, Isolation
+Forest and EWMA score the identical labeled timeline (8 h simulated traffic:
+normal head + all five scenarios back-to-back; same chronological train
+split; each detector's own documented threshold convention). k-means and
+EWMA cover ≈100% of every episode at 0 false alarms on held-out normal;
+Isolation Forest ranks the attacks cleanly but its train-quantile threshold
+breaks on this heavy-tailed normal traffic. Per-scenario rates, latency,
+plots and findings: [`reports/results-benchmark.md`](reports/results-benchmark.md).
 
 Goal: a solid, well-evaluated k-means (and beyond) detector for Modbus TCP
 traffic.
