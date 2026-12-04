@@ -24,8 +24,9 @@ per-detector reports (reports/detect-*.md) cannot give:
      documented threshold conventions differ. No retuning.
   5. metrics on the scored region: per-scenario detection rate, false-alarm
      rate on normal windows, precision, F1, and first-alert latency per
-     scenario  ->  this script's report (reports/results-benchmark.md)
-     + data/bench/benchmark.json (plots: reports/make_benchmark_plots.py)
+     scenario, saved to data/bench/benchmark.json; the human-readable alert
+     map is reports/benchmark-overview.png
+     (regenerate graphics with reports/make_benchmark_plots.py)
 
 Operating points compared (all computed from the detectors' own outputs):
   k-means    distance to nearest centroid > q99 of TRAIN distances   (native)
@@ -63,22 +64,6 @@ SCENARIOS = ["normal", "poll-storm", "write-flood", "off-schedule",
              "rogue-master", "exception-storm"]
 ANOMALY_SCENARIOS = SCENARIOS[1:]
 
-# report text per scenario (mirrors simulate.py --scenario semantics)
-SCN_CHANGE = {
-    "poll-storm": "HMI poll interval ÷ 10",
-    "write-flood": "FC6 write every ~2 s",
-    "off-schedule": "poll gaps uniform 0.2–6 s",
-    "rogue-master": "2nd source IP, 1 s period",
-    "exception-storm": "~1/3 of requests excepted",
-}
-SCN_TARGET = {
-    "poll-storm": "n_req",
-    "write-flood": "n_write_fc",
-    "off-schedule": "poll_gap_cv",
-    "rogue-master": "n_masters",
-    "exception-storm": "n_except",
-}
-
 ALERT_HEADER = "window_id,score,alert"
 WINDOW_S = 60.0          # pinned window length
 MIN_TRAIN = 10           # every detector refuses < 10 training windows
@@ -86,14 +71,8 @@ Q_NORM = 0.99            # normalized operating point: q99 of TRAIN scores
 METHODS = ("kmeans", "iforest", "ewma")
 METHOD_TITLE = {"kmeans": "k-means", "iforest": "Isolation Forest", "ewma": "EWMA"}
 
-# native operating points in report order
+# native operating points (used to check the JSON summary in the selftest)
 NATIVE_OPS = ["kmeans", "iforest", "ewma-alarm", "ewma-ooc"]
-NATIVE_LABEL = {
-    "kmeans": "k-means",
-    "iforest": "iforest",
-    "ewma-alarm": "EWMA alarms",
-    "ewma-ooc": "EWMA out-of-ctrl",
-}
 NATIVE_LONG = {
     "kmeans": "k-means (dist > q99 train)",
     "iforest": "iforest (score > q99 train)",
@@ -342,21 +321,7 @@ def op_metrics(alert: np.ndarray, seq: list[str], truth_anom: np.ndarray,
     return m
 
 
-# --------------------------------------------------------------- reporting
-
-
-def pct(x: float) -> str:
-    return "n/a" if x != x else f"{100 * x:.1f}%"
-
-
-def f2(x: float) -> str:
-    return f"{x:.2f}"
-
-
-def lat(x: int | None) -> str:
-    if x is None:
-        return "—"
-    return "w+0 (immediate)" if x == 0 else f"w+{x} (~{x * WINDOW_S / 60:.0f} min)"
+# --------------------------------------------------------------- persistence
 
 
 def rel(path: Path) -> str:
@@ -364,315 +329,6 @@ def rel(path: Path) -> str:
         return str(path.relative_to(ROOT))
     except ValueError:
         return str(path)
-
-
-def scenario_table(labels_by_id: dict[int, str], spans: list[dict]) -> str:
-    lines = ["| scenario | injected change | hours | windows | events |",
-             "|---|---|---|---|---|"]
-    for sp in spans:
-        s = sp["scenario"]
-        n_win = sum(1 for v in labels_by_id.values() if v == s)
-        change = SCN_CHANGE.get(s, "— (normal baseline)")
-        lines.append(f"| {s} | {change} | {sp['hours']:g} | {n_win} | {sp['n_events']} |")
-    return "\n".join(lines)
-
-
-def injection_table(rows: list[dict], labels_by_id: dict[int, str],
-                    n_train: int) -> str:
-    """Scenario target-feature means vs the training baseline (normal head)."""
-    features = ("n_req", "n_write_fc", "n_except", "n_masters",
-                "poll_gap_mean_s", "poll_gap_cv")
-    df = pd.DataFrame(rows).set_index("window_id")
-    ids = sorted(labels_by_id)
-
-    def mean_for(sel: list[int], feat: str) -> float:
-        return float(pd.to_numeric(df.loc[sel, feat], errors="coerce").mean())
-
-    baseline = {f: mean_for(ids[:n_train], f) for f in features}
-    lines = ["| scenario | traffic change | target feature | normal (train) | scenario | divergence |",
-             "|---|---|---|---|---|---|"]
-    for s in ANOMALY_SCENARIOS:
-        feat = SCN_TARGET[s]
-        sel = [w for w in ids if labels_by_id[w] == s]
-        base, sc = baseline[feat], mean_for(sel, feat)
-        if base < 1e-9:
-            div = "new signal" if sc > 0 else "—"
-        elif sc >= base:
-            div = f"×{sc / base:.1f} ↑"
-        else:
-            div = f"×{base / sc:.1f} ↓"
-        lines.append(f"| {s} | {SCN_CHANGE[s]} | `{feat}` | {base:.2f} | {sc:.2f} | {div} |")
-    return "\n".join(lines)
-
-
-def rates_table(ops: dict, keys: list[str], header: list[str]) -> str:
-    lines = ["| scenario | " + " | ".join(header) + " |",
-             "|---|" + "---|" * len(header)]
-    for s in ANOMALY_SCENARIOS:
-        cells = [pct(ops[k]["metrics"]["rates"][s]) for k in keys]
-        lines.append(f"| {s} | " + " | ".join(cells) + " |")
-    return "\n".join(lines)
-
-
-def summary_table(ops: dict, keys: list[str], header: list[str],
-                  n_scored_normal: int) -> str:
-    lines = ["| scored-region metric | " + " | ".join(header) + " |",
-             "|---|" + "---|" * len(header)]
-    lines.append("| false-alarm rate on normal | "
-                 + " | ".join(pct(ops[k]["metrics"]["fpr"]) for k in keys) + " |")
-    lines.append("| precision | "
-                 + " | ".join(f2(ops[k]["metrics"]["precision"]) for k in keys) + " |")
-    lines.append("| recall | "
-                 + " | ".join(f2(ops[k]["metrics"]["recall"]) for k in keys) + " |")
-    lines.append("| **F1** | "
-                 + " | ".join(f"**{f2(ops[k]['metrics']['f1'])}**" for k in keys) + " |")
-    lines.append(f"(false alarms measured on the {n_scored_normal} held-out "
-                 "normal windows; precision/recall/F1 over all scored windows)")
-    return "\n".join(lines)
-
-
-def latency_table(ops: dict) -> str:
-    keys = NATIVE_OPS
-    lines = ["| scenario | " + " | ".join(NATIVE_LABEL[k] for k in keys) + " |",
-             "|---|" + "---|" * len(keys)]
-    for s in ANOMALY_SCENARIOS:
-        cells = [lat(ops[k]["metrics"]["latency"][s]) for k in keys]
-        lines.append(f"| {s} | " + " | ".join(cells) + " |")
-    return "\n".join(lines)
-
-
-def findings(context: dict, ops: dict) -> str:
-    """Data-driven bullets — every claim comes from the metrics above."""
-    native = {k: ops[k]["metrics"] for k in NATIVE_OPS}
-    seq = np.array(context["seq"])
-    n_train = context["n_train"]
-    bullets = []
-
-    # 1. winners by F1, ties grouped
-    ranked = sorted(NATIVE_OPS, key=lambda k: -native[k]["f1"])
-    best = native[ranked[0]]["f1"]
-    winners = [k for k in ranked if native[k]["f1"] >= best - 0.005]
-    rest = [k for k in ranked if k not in winners]
-    bullet = "**Best per-window F1 on the scored region: " \
-        + " and ".join(NATIVE_LONG[k] for k in winners) \
-        + f" — tie at {f2(best)}."
-    if rest:
-        bullet += " Behind: " + ", ".join(
-            f"{NATIVE_LABEL[k]} {f2(native[k]['f1'])}" for k in rest) + "."
-    bullets.append(bullet)
-
-    # 2. k-means: coverage + false alarms
-    km = native["kmeans"]
-    bullet = (f"k-means flags {100 * km['recall']:.1f}% of all anomaly windows "
-              f"({km['tp']} of {km['tp'] + km['fn']}) with {km['fp']} false "
-              f"alarm(s) on {context['n_scored_normal']} held-out normal windows.")
-    if km["fn"]:
-        weak = [s for s in ANOMALY_SCENARIOS if km["rates"][s] < 0.999]
-        bullet += (" Its only miss(es): " + ", ".join(
-            f"{s} ({100 * km['rates'][s]:.1f}% coverage)" for s in weak)
-            + " — windows where the injected signal is weakest (e.g. few "
-              "exception responses) sit inside the 1%-quantile train budget.")
-    bullets.append(bullet)
-
-    # 3. iforest: scores rank fine, absolute train-quantile threshold breaks
-    ifs = ops["iforest"]
-    tr = ifs["score"][:n_train]
-    atk = ifs["score"][context["truth_anom"] & (np.arange(len(seq)) >= n_train)]
-    bullets.append(
-        "**Isolation Forest's scores rank the attacks, but its train-quantile "
-        "threshold breaks on this traffic.** Normal train windows have a heavy "
-        "score tail (rare-but-legitimate events: clustered operator writes, "
-        f"high `poll_gap_cv` from FC3-pooled gaps) reaching {float(tr.max()):.2f}, "
-        f"while attack windows score {float(atk.min()):.2f}–{float(atk.max()):.2f} "
-        f"(normal median {float(np.median(tr)):.2f} — the ranking is clean). The "
-        f"q99-of-train threshold ({ifs['thr']:.3f}) therefore lands inside the "
-        "attack range: only stray windows alert. This is the documented "
-        "train-quantile failure mode on heavy-tailed normal features — with "
-        "small train splits the quantile is effectively max-of-train "
-        "(see detect-iforest.md's known limitations).")
-
-    # 4. features constant in train: the iforest blindness vs invariant charts
-    ex_mean = float(ops["iforest"]["score"][seq == "exception-storm"].mean())
-    bullets.append(
-        "**Attacks on train-constant features separate the methods. "
-        "exception-storm** changes only `n_except`, which is constant in normal "
-        "train: the forest never splits on it, so exception windows keep normal "
-        f"scores (mean {ex_mean:.2f}) and go undetected — while k-means keeps "
-        f"the feature in its z-scored distance ({100 * native['kmeans']['rates']['exception-storm']:.0f}% "
-        "coverage) and EWMA charts it as a hard invariant (any deviation "
-        f"breaches: {100 * native['ewma-ooc']['rates']['exception-storm']:.0f}% "
-        "out of control). **rogue-master's** `n_masters` invariant behaves the "
-        "same, though its extra request volume still moves iforest's other "
-        "features.")
-
-    # 5. EWMA alarm panel vs out-of-control: latching + boundary labels + state
-    fa, fo = native["ewma-alarm"], native["ewma-ooc"]
-    n_al = fa["tp"] + fa["fp"]
-    late = [s for s in ANOMALY_SCENARIOS
-            if fo["rates"][s] >= 0.99 and fa["rates"][s] <= 0.01]
-    bullet = (f"EWMA's alarm panel latches **one alarm per excursion** ({n_al} "
-              f"alarms while {fo['tp'] + fo['fp']} windows are out of control) — "
-              "the dead-time design working, not a miss; the out-of-control "
-              "column is the per-window comparison.")
-    if late:
-        bullet += (" The scenarios where the alarm *rate* reads 0% ("
-                   + ", ".join(late) + ") are a label-granularity effect: their "
-                   "single alarm fires in the boundary window where the episode "
-                   "starts, which the majority-of-events rule assigns to the "
-                   "preceding scenario. Control charts also carry state — after "
-                   "each episode the smoothed chart takes ~2·span windows to "
-                   "decay, so some next-scenario windows are recovery bleed "
-                   "(every scenario is still covered by its own chart).")
-    bullets.append(bullet)
-
-    # 6. false alarms + measurement resolution
-    fprs = {NATIVE_LABEL[k]: native[k]["fpr"] for k in NATIVE_OPS}
-    n_norm = context["n_scored_normal"]
-    bullets.append(
-        "False alarms on held-out normal windows: "
-        + ", ".join(f"{k} {pct(v)}" for k, v in fprs.items())
-        + f" ({n_norm} held-out windows, so rates resolve only to ~{100 / n_norm:.1f}%; "
-          "the q99 construction budgets ~1% on train — k-means/iforest spend "
-          "less out-of-sample, EWMA's 3σ limits are effectively tighter).")
-
-    # 7. latency (only operating points that actually detect)
-    lat_ops = [k for k in NATIVE_OPS if native[k]["recall"] >= 0.5]
-    vals = [native[k]["latency"][s] for k in lat_ops for s in ANOMALY_SCENARIOS
-            if native[k]["latency"][s] is not None]
-    if vals:
-        lead = ("immediately (in the first window of each episode)"
-                if max(vals) == 0 else f"within {max(vals)} window(s) of episode start")
-        bullets.append(
-            "Detecting operating points raise their first alert " + lead +
-            " — differences between methods show up in coverage and false "
-            "alarms, not in lead time (iforest's rare alerts are threshold "
-            "stragglers mid-episode, not lead time).")
-
-    return "\n".join(f"- {b}" for b in bullets)
-
-
-def write_report(args: argparse.Namespace, spans: list[dict], rows: list[dict],
-                 labels_by_id: dict[int, str], mixed: set[int],
-                 context: dict, ops: dict, n_train_frac: float,
-                 report_path: Path) -> None:
-    nat_keys, nat_head = NATIVE_OPS, [NATIVE_LABEL[k] for k in NATIVE_OPS]
-    norm_keys = ["kmeans-q99", "iforest-q99", "ewma-q99"]
-    norm_head = ["k-means", "iforest", "EWMA"]
-    total_h = args.hours_normal + 5 * args.hours_scenario
-
-    agree = {m: ops[m].get("native_vs_q99_agree", 1.0) for m in ("kmeans", "iforest")}
-    agree_note = ""
-    if any(a < 1.0 for a in agree.values()):
-        det = ", ".join(f"{METHOD_TITLE[m]} {100 * a:.1f}%" for m, a in agree.items() if a < 1.0)
-        agree_note = (f"\n(alert-column vs recomputed-threshold agreement: {det} — "
-                      "a rounding artifact of the detectors' 6-decimal score CSVs.)")
-
-    text = f"""# Detector benchmark — k-means vs Isolation Forest vs EWMA
-
-All three detectors score the **same labeled timeline** under the same split:
-`simulate.py` generates {total_h:g} h of traffic — a normal head followed by the
-five anomaly scenarios back-to-back (deterministic per seed {args.seed}) —
-`featurize.py` turns it into one `windows.csv` ({WINDOW_S:g} s windows, pinned
-schema), and each detector trains on the normal head and scores the rest with
-its own documented threshold convention. No detector is retuned. Method docs:
-[k-means](detect-kmeans.md) · [Isolation Forest](detect-iforest.md) ·
-[EWMA](detect-ewma.md). Per-detector deep dives: [results-kmeans.md](results-kmeans.md).
-
-## How to reproduce
-
-```sh
-cd lab && just benchmark        # simulate -> featurize once -> 3 detectors -> metrics -> this report + plots
-```
-
-equivalent to:
-
-```sh
-python3 lab/benchmark.py --seed {args.seed} --hours-normal {args.hours_normal:g} --hours-scenario {args.hours_scenario:g}
-python3 reports/make_benchmark_plots.py
-```
-
-This report is generated — rerunning with the same arguments reproduces it
-byte-identically.
-
-## Data and protocol
-
-{scenario_table(labels_by_id, spans)}
-
-- **Ground truth**: the scenario that contributed the majority of a window's
-  events ({len(mixed)} boundary window(s) at scenario transitions saw two
-  scenarios; ties go to the earlier one). Labels are contiguous blocks, so the
-  split below never leaks anomalies into training.
-- **Edge windows**: the window grid is aligned to the first event, so the
-  timeline's first and last windows hold partial 60 s coverage; the benchmark
-  drops them (1–2 rows) as start/end artifacts — every detector scores the
-  identical remaining windows.csv.
-- **Split**: train on the first {context['n_train']} windows (first
-  {n_train_frac:.2f} of the normal block); score the remaining
-  {context['n_scored']} windows — {context['n_scored_normal']} held-out normal
-  (false-alarm measurement) + {context['n_scored_anom']} anomaly windows.
-- **Operating points** (native defaults, no retuning):
-
-| operating point | construction |
-|---|---|
-| {NATIVE_LONG['kmeans']} | distance to nearest centroid > 0.99-quantile of training distances |
-| {NATIVE_LONG['iforest']} | −`score_samples` > 0.99-quantile of training scores |
-| {NATIVE_LONG['ewma-alarm']} | new alarm on a 3σ control-limit breach (span 20), latched with re-arm |
-| {NATIVE_LONG['ewma-ooc']} | score > 0 — any charted feature currently beyond its limits (per-window view of the same run) |
-| normalized | score > 0.99-quantile of the detector's own train scores — same construction for all three (identical to the native point for k-means/iforest) |
-
-{agree_note}
-
-## Scenario injections vs normal baseline
-
-Window means of each scenario's target feature vs the training baseline:
-
-{injection_table(rows, labels_by_id, context['n_train'])}
-
-## Detection results — native operating points
-
-Per-scenario detection rate (% of the scenario's windows flagged):
-
-{rates_table(ops, nat_keys, nat_head)}
-
-{summary_table(ops, nat_keys, nat_head, context['n_scored_normal'])}
-
-## First-alert latency
-
-Windows from episode start to the first alert (1 window = {WINDOW_S:g} s):
-
-{latency_table(ops)}
-
-## Normalized operating point (score > q99 of train scores)
-
-The same metrics with every detector thresholded at the 0.99-quantile of its
-own training scores — thresholds (and therefore false-alarm budgets) are now
-directly comparable:
-
-{rates_table(ops, norm_keys, norm_head)}
-
-{summary_table(ops, norm_keys, norm_head, context['n_scored_normal'])}
-
-## Plots
-
-Feature timeline with scenario bands (band = normal train mean ±2σ):
-
-![features](plots/benchmark-features.png)
-
-Detector scores over the whole timeline; red = flagged windows
-(EWMA: circles = out of control, triangles = latched alarms):
-
-![scores](plots/benchmark-scores.png)
-
-Detection rate per scenario and false-alarm rate on normal:
-
-![rates](plots/benchmark-detection-rates.png)
-
-## Findings
-
-{findings(context, ops)}
-"""
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(text)
 
 
 def write_benchmark_json(args: argparse.Namespace, spans: list[dict],
@@ -721,10 +377,9 @@ def write_benchmark_json(args: argparse.Namespace, spans: list[dict],
 # ---------------------------------------------------------------- pipeline
 
 
-def run_pipeline(args: argparse.Namespace, data_dir: Path,
-                 report_path: Path | None) -> dict:
+def run_pipeline(args: argparse.Namespace, data_dir: Path) -> dict:
     """simulate -> featurize -> labels -> split -> detectors -> metrics.
-    Returns everything the report/JSON writers need."""
+    Returns everything the JSON writer and the visualizations need."""
     print(f"benchmark: simulating {args.hours_normal + 5 * args.hours_scenario:g} h "
           f"timeline (6 scenarios, seed {args.seed}) -> {rel(data_dir)}/sim-*.jsonl")
     spans = simulate_timeline(args.seed, args.hours_normal, args.hours_scenario,
@@ -762,10 +417,8 @@ def run_pipeline(args: argparse.Namespace, data_dir: Path,
     context, ops = evaluate(labels_by_id, alerts, n_train, WINDOW_S)
     write_benchmark_json(args, spans, labels_by_id, mixed, context, ops,
                          train_fraction, data_dir / "benchmark.json", n_dropped)
-    if report_path is not None:
-        write_report(args, spans, rows, labels_by_id, mixed, context, ops,
-                     args.train_fraction, report_path)
-        print(f"benchmark: wrote {rel(report_path)} + {rel(data_dir / 'benchmark.json')}")
+    print(f"benchmark: wrote {rel(data_dir / 'benchmark.json')} "
+          "(render with reports/make_benchmark_plots.py)")
     return {"spans": spans, "labels": labels_by_id, "context": context, "ops": ops,
             "data_dir": data_dir}
 
@@ -777,11 +430,11 @@ def selftest() -> int:
     """Mini end-to-end benchmark in a temp dir + detection sanity + determinism."""
     seed = 7
     with tempfile.TemporaryDirectory() as td:
-        data_dir, report = Path(td) / "bench", Path(td) / "report.md"
+        data_dir = Path(td) / "bench"
         args = argparse.Namespace(seed=seed, hours_normal=0.5, hours_scenario=0.2,
                                   interval=2.0, train_fraction=0.5,
-                                  data_dir=str(data_dir), report=str(report))
-        res = run_pipeline(args, data_dir, report)
+                                  data_dir=str(data_dir))
+        res = run_pipeline(args, data_dir)
         ctx, ops = res["context"], res["ops"]
 
         # pinned schemas + label integrity
@@ -821,7 +474,6 @@ def selftest() -> int:
         assert kmeans_q99_agree == 1.0, "kmeans native threshold should equal q99 exactly"
 
         # determinism: same seed -> identical windows + identical alerts
-        args2 = argparse.Namespace(**{**vars(args)})
         spans2 = simulate_timeline(seed, args.hours_normal, args.hours_scenario,
                                    args.interval, data_dir)
         paths2 = [Path(sp["path"]) for sp in spans2]
@@ -841,12 +493,10 @@ def selftest() -> int:
         assert (data_dir / "alerts-kmeans2.csv").read_bytes() == \
                (data_dir / "alerts-kmeans.csv").read_bytes(), "kmeans not deterministic"
 
-        # report structure
-        text = report.read_text()
-        for section in ("## Data and protocol", "## Detection results",
-                        "## First-alert latency", "## Normalized operating point",
-                        "## Findings"):
-            assert section in text, f"report missing {section}"
+        # machine-readable summary covers every native operating point
+        doc = json.loads((data_dir / "benchmark.json").read_text())
+        assert len(doc["scenarios"]) == len(SCENARIOS)
+        assert all(key in doc["operating_points"] for key in NATIVE_OPS)
 
         n = ctx["n_total"]
         print(f"selftest: {n} windows ({ctx['n_train']} train / {ctx['n_scored']} scored), "
@@ -886,9 +536,6 @@ def main(argv=None) -> int:
                          "false-alarm measurement)")
     ap.add_argument("--data-dir", default=str(LAB / "data" / "bench"),
                     help="output directory (default lab/data/bench, gitignored)")
-    ap.add_argument("--report", default=str(ROOT / "reports" / "results-benchmark.md"),
-                    help="report path (default reports/results-benchmark.md; "
-                         "empty string skips report writing)")
     ap.add_argument("--selftest", action="store_true",
                     help="mini end-to-end run + detection sanity + determinism, exit 0")
     args = ap.parse_args(argv)
@@ -896,8 +543,7 @@ def main(argv=None) -> int:
     if args.selftest:
         return selftest()
 
-    report_path = Path(args.report) if args.report else None
-    run_pipeline(args, Path(args.data_dir), report_path)
+    run_pipeline(args, Path(args.data_dir))
     return 0
 
 

@@ -32,8 +32,8 @@ scenarios) and window features. Details: `lab/README.md`.
 | `lab/simulate.py` | **offline** fleet-shaped traffic simulator → `events.jsonl` (pinned contract): the 4 pollers scan their target lists in fixed-period bursts, normal + 5 anomaly scenarios, deterministic per `--seed` |
 | `lab/featurize.py` | **offline** featurizer → `windows.csv` (pinned schema) from `events.jsonl` and/or pcaps (host-side tshark) |
 | `lab/detect_kmeans.py` | **offline** one-class k-means detector → `alerts CSV` (`window_id,score,alert`); train on a normal reference (`--train-file`) or on the head of the input; `--selftest` included |
-| `lab/benchmark.py` | **offline** three-way detector benchmark (k-means vs Isolation Forest vs EWMA): one labeled timeline, identical split for all detectors → `reports/results-benchmark.md` + plots |
-| `reports/` | results reports with plots (`results-kmeans.md`, `results-benchmark.md`), detector method docs (`detect-*.md`), plot scripts |
+| `lab/benchmark.py` | **offline** three-way detector benchmark (k-means vs Isolation Forest vs EWMA): one labeled timeline, identical split for all detectors → alert-map dashboard + plots |
+| `reports/` | results report with plots (`results-kmeans.md`), benchmark alert map (`benchmark-overview.png`), detector method docs (`detect-*.md`), plot scripts |
 | `docs/primer-modbus-kmeans.md` | **read this**: Modbus TCP + k-means onboarding for this project |
 | `flake.nix` + `flake.lock` + `.envrc` | reproducible dev shell (nix + direnv) |
 
@@ -56,11 +56,16 @@ reproduction: [`reports/results-kmeans.md`](reports/results-kmeans.md).
 **Three-way benchmark** (`cd lab && just benchmark`): k-means, Isolation
 Forest and EWMA score the identical labeled timeline (8 h simulated traffic:
 normal head + all five scenarios back-to-back; same chronological train
-split; each detector's own documented threshold convention). k-means and
+split; each detector's own documented threshold convention). The alert map
+below uses **one square per 60-second window**: red is flagged traffic, pale
+is not flagged. Side-by-side rows make caught and missed episodes easy to
+compare. k-means and
 EWMA cover ≈100% of every episode at 0 false alarms on held-out normal;
 Isolation Forest ranks the attacks cleanly but its train-quantile threshold
-breaks on this heavy-tailed normal traffic. Per-scenario rates, latency,
-plots and findings: [`reports/results-benchmark.md`](reports/results-benchmark.md).
+breaks on this heavy-tailed normal traffic. Larger diagnostic plots are in
+[`reports/plots/`](reports/plots/).
+
+![Per-minute alert map: which detector flagged which unusual traffic](reports/benchmark-overview.png)
 
 Goal: a solid, well-evaluated k-means (and beyond) detector for Modbus TCP
 traffic.

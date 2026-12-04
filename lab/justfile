@@ -162,7 +162,7 @@ check:
     python3 detect_ewma.py --selftest
     python3 benchmark.py --selftest
 
-# score one labeled timeline with k-means, iforest and EWMA -> report + plots
+# score one labeled timeline with k-means, iforest and EWMA -> dashboard + plots
 benchmark hours-normal='3' hours-scenario='1' seed='42':
     python3 benchmark.py --hours-normal {{hours-normal}} --hours-scenario {{hours-scenario}} --seed {{seed}}
     python3 ../reports/make_benchmark_plots.py
