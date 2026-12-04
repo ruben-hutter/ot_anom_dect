@@ -90,11 +90,11 @@ def plot_alert_map(windows, labels, alerts, doc):
             "Write requests per minute", "n_write_fc"),
         "off-schedule": (
             "OFF-SCHEDULE POLLING",
-            "The regular polling heartbeat has become erratic",
-            "Poll-gap variation (larger = less regular)", "poll_gap_cv"),
+            "The historian's fixed sweep becomes fast, irregular polling",
+            "Pooled poll-gap variation (drops — the slow sweep is gone)", "poll_gap_cv"),
         "rogue-master": (
             "ROGUE MASTER",
-            "An unexpected second client is polling the PLC",
+            "An unexpected extra client is polling one PLC",
             "Masters seen per minute", "n_masters"),
         "exception-storm": (
             "EXCEPTION STORM",

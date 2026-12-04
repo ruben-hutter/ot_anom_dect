@@ -221,3 +221,11 @@ supporting diagnostics; `lab/data/bench/benchmark.json` contains the detailed
 machine-readable rates, latency, precision and F1 (gitignored). All outputs
 are deterministic for the same seed and parameters; `benchmark.py --selftest`
 exercises a mini end-to-end run in a temp dir.
+
+Fleet-timeline results (seed 42: 3 h normal + 5 × 1 h scenarios → 479
+windows, 90 train / 389 scored): k-means and EWMA's out-of-control view flag
+100% of every episode, with 3.4% (k-means, 3/89) and 0% false alarms on the
+held-out normal tail. Isolation Forest's q99-of-train threshold saturates
+near the training maximum on this bursty fleet normal — 10/300 anomaly
+windows flagged — so there it works as a ranking signal, not a threshold
+alarm.

@@ -54,15 +54,20 @@ bursts, not the old 1-PLC heartbeat). Tables, plots and one-command
 reproduction: [`reports/results-kmeans.md`](reports/results-kmeans.md).
 
 **Three-way benchmark** (`cd lab && just benchmark`): k-means, Isolation
-Forest and EWMA score the identical labeled timeline (8 h simulated traffic:
-normal head + all five scenarios back-to-back; same chronological train
-split; each detector's own documented threshold convention). The alert map
-below uses **one square per 60-second window**: red is flagged traffic, pale
-is not flagged. Side-by-side rows make caught and missed episodes easy to
-compare. k-means and
-EWMA cover ≈100% of every episode at 0 false alarms on held-out normal;
-Isolation Forest ranks the attacks cleanly but its train-quantile threshold
-breaks on this heavy-tailed normal traffic. Larger diagnostic plots are in
+Forest and EWMA score the identical labeled timeline — 8 h of fleet-shaped
+traffic (3 h normal + all five scenarios back-to-back) featurized into 479
+60-second windows; every detector trains on the first 90 normal windows and
+scores the same 389 (89 held-out normal + 300 anomaly) under its own
+documented threshold convention. The alert map below uses **one square per
+60-second window**: red is flagged traffic, pale is not flagged. Side-by-side
+rows make caught and missed episodes easy to compare. On the fleet timeline
+k-means (k=3, q99-of-train distances) and EWMA (out-of-control view) flag
+**100% of every episode at zero-window latency**; k-means raises 3 false
+alarms on the 89 held-out normal windows (3.4%), EWMA none. Isolation Forest
+still ranks four of the five episodes above the training traffic, but its
+q99-of-train threshold saturates near the training maximum: only 10 of 300
+anomaly windows are flagged (9 of them poll-storm), and exception-storm no
+longer separates on the score itself. Larger diagnostic plots are in
 [`reports/plots/`](reports/plots/).
 
 ![Per-minute alert map: which detector flagged which unusual traffic](reports/benchmark-overview.png)
