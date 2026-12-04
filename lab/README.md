@@ -88,15 +88,16 @@ bursts** (each poller walks its target list one FC4 per cycle, plus the FC3
 setpoint check every Nth cycle — so a master's requests arrive in short
 bursts once per scan period). Rare operator FC6 writes round it off.
 
-Measured on a real 75 s fleet capture (`just capture 75`, full 60 s windows):
+Measured on a real 75 s fleet capture (`just capture 75`, full 60 s windows),
+next to the offline simulator's fleet-shaped `normal` (`just sim-all 2`):
 
-| feature | old 1-PLC lab | fleet, merged pcap | fleet, per-PLC pcap |
-|---|---|---|---|
-| `n_req` / window | ≈ 32 | ≈ 365 | ≈ 50–82 |
-| `n_masters` | 1 | 4 | 3–4 |
-| `n_write_fc` | ≈ 0 | ≈ 0 | ≈ 0 |
-| `poll_gap_mean_s` | ≈ 1.8 | ≈ 0.4–0.5 | ≈ 1.2–1.6 |
-| `poll_gap_cv` | ≈ 0.33 | ≈ 2.7–3.9 | ≈ 1.4–2.3 |
+| feature | old 1-PLC lab | fleet, merged pcap | fleet, per-PLC pcap | sim normal (fleet-shaped) |
+|---|---|---|---|---|
+| `n_req` / window | ≈ 32 | ≈ 365 | ≈ 50–82 | ≈ 436 |
+| `n_masters` | 1 | 4 | 3–4 | ≈ 4.1 |
+| `n_write_fc` | ≈ 0 | ≈ 0 | ≈ 0 | ≈ 0.1 |
+| `poll_gap_mean_s` | ≈ 1.8 | ≈ 0.4–0.5 | ≈ 1.2–1.6 | ≈ 0.46 |
+| `poll_gap_cv` | ≈ 0.33 | ≈ 2.7–3.9 | ≈ 1.4–2.3 | ≈ 3.8 |
 
 Why the gap stats differ: the pinned `poll_gap_*` definition pools
 consecutive FC3/FC4 read requests **per master** — with multi-target
@@ -104,8 +105,10 @@ masters, that pool includes the near-zero gaps *between* targets inside one
 scan burst, not just the between-cycles heartbeat. (The same effect already
 existed in the 1-PLC lab from the FC3-after-FC4 pooling; the scan bursts
 amplify it.) The heartbeat is still exactly fixed-period — it's just pooled
-differently. Train/detect on fleet captures, not on simulator normal, if
-you want the fleet magnitudes.
+differently. The offline simulator reproduces this shape, so sim normal now
+lands in the same ballpark as fleet captures (rightmost column) — good
+enough to smoke-test detectors offline; for published numbers, train and
+validate on real captures.
 
 `data/` is gitignored — captures and generated datasets never get committed.
 
@@ -119,7 +122,7 @@ the sibling worktrees are built against:
 time, src = master; `values` from the response, `null` if absent/exception):
 
 ```json
-{"ts": 1765000000.5, "src": "172.27.100.2", "dst": "172.27.100.3", "unit_id": 1,
+{"ts": 1765000000.5, "src": "172.27.100.11", "dst": "172.27.100.101", "unit_id": 1,
  "fc": 4, "addr": 0, "count": 2, "values": [213, 1], "exception": false}
 ```
 
@@ -138,27 +141,46 @@ distinct addresses written.
 
 ### `simulate.py` — offline traffic simulator
 
-Mimics the **original 1-PLC lab's** traffic: one HMI master polling FC4
-`ir[0..1]` every `--interval` (2 s ±0.2 s jitter) + FC3 `hr[0]` every 10th
-cycle, operator FC6 setpoint writes ~1 per 10 min; register values come from
-the same 1 Hz heated-loop process sim as `modbus/server.py`. Deterministic
-per `--seed`; `--hours 1` runs in milliseconds. IPs are illustrative (master
-172.27.100.2 → PLC 172.27.100.3). The simulator does **not** model the fleet
-yet — its `normal` magnitudes match the old single-PLC lab (see the table
-above for the fleet's). Extending it to the fleet shape is future work; the
-events contract itself is unchanged.
+Mimics the **deployed fleet's** traffic shape (poller table from
+`gen_topology.py`, which it imports): the 4 pollers run fixed-period scan
+loops over their target lists — one FC4 `ir[0..1]` read per PLC per cycle
+plus an FC3 `hr[0]` check on every target of the Nth cycle (hmi-1 2 s,
+hmi-2 3 s, scada-1 5 s, historian-1 30 s FC4-only), requests inside a burst
+fire at sub-10 ms gaps and the poller sleeps out the rest of its cycle, like
+`modbus/master.py`. Rare operator FC6 setpoint writes (~1 per 10 min, from
+an op console IP, with an op.py-style FC4/FC3 read-back) round it off.
+Poller/PLC IPs are synthetic but distinct per node (features only care about
+distinctness); register values come from per-PLC heated-loop process sims
+using the fleet's profiles (same formula as `modbus/server.py`).
+Deterministic per `--seed`; `--hours 1` runs in milliseconds. Normal
+magnitudes land in the fleet-capture ballpark (≈436 requests/window, 4
+masters, burst-pooled `poll_gap_mean_s` ≈ 0.46 with cv ≈ 3.8 — see the
+table above), so `just sim-all` closes the old simulator-vs-fleet gap.
 
 `--scenario` emits labeled traffic targeting one window feature each
 (featurize + compare: `just sim-all`):
 
 | Scenario | Traffic | Target feature |
 |---|---|---|
-| `normal` | baseline (above) | — |
-| `poll-storm` | poll interval / 10 | `n_req` ↑, `poll_gap_mean_s` ↓ |
-| `write-flood` | FC6 write every ~2 s | `n_write_fc` ↑ |
-| `off-schedule` | poll gaps uniform 0.2–6 s | `poll_gap_cv` ↑ |
-| `rogue-master` | 2nd src IP polling at 1 s | `n_masters` = 2 |
+| `normal` | fleet scan-loop baseline (above) | — |
+| `poll-storm` | one poller's period ÷ 10 (hmi-1: 2 s → 0.2 s) | `n_req` ↑ |
+| `write-flood` | operator FC6 write every ~2 s | `n_write_fc` ↑ |
+| `off-schedule` | one poller's request gaps uniform 0.2–6 s (historian-1) | `poll_gap_cv` ↓ (pooling artifact, see note below) |
+| `rogue-master` | extra 5th src IP looping on one PLC at 1 s | `n_masters` ↑ |
 | `exception-storm` | ~1/3 of requests excepted | `n_except` ↑ |
+
+Scenario notes:
+
+- **off-schedule** makes the historian's request gaps uniform 0.2–6 s — wild
+  compared to its 30 s sweep, yet the *pooled* `poll_gap_cv` drops (≈ ×0.6):
+  normal's pooled cv is dominated by the historian's two ~30 s sweep gaps per
+  window, and once the historian polls often-but-irregularly those extremes
+  leave the pool. The per-master view shows the true irregularity (its own
+  gap cv ≈ 0.47), and the detector flags every window on the joint distance.
+- **rogue-master** deliberately polls a single PLC, so `n_req` barely moves
+  and the new 5th source IP is the dominant signal.
+- **write-flood** writes come from the op console IP, so `n_masters` lifts to
+  5 alongside the `n_write_fc` spike.
 
 ### `featurize.py` — events/pcap → windows.csv
 

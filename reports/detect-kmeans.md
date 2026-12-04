@@ -56,12 +56,16 @@ elbow is visible. The best k ≥ 2 is taken **only if its silhouette ≥ 0.5**
 the one-class case, where normal traffic is a single tight cluster. Forcing a
 k is possible via `--k`.
 
-Rationale: this lab's normal traffic has no distinct regimes (one HMI, one
-poll period), so a homogeneous blob should not be split arbitrarily —
+Rationale: this lab's normal traffic has no distinct regimes — the fleet's
+4 pollers run fixed schedules, so full 60 s windows form one homogeneous
+blob — and a homogeneous blob should not be split arbitrarily —
 splitting a blob raises the threshold's job (per-cluster distances get
 smaller) and can *hide* anomalies that sit between artificial half-clusters.
 With silhouette < 0.5 the split is artificial; k = 1 keeps "normal" tight and
-the distance threshold strict.
+the distance threshold strict. (On the fleet-shaped simulator data the rule
+picks k = 2 only because the run's partial head/tail windows — cut by the
+60 s window grid — split off as a tiny second regime; the 119 full windows
+stay one cluster.)
 
 The threshold itself is the empirical `--threshold-quantile` of training
 scores, i.e. it inherits the training distance distribution including

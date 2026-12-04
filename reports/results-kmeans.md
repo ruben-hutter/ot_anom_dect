@@ -40,11 +40,13 @@ python3 featurize.py --pcap 'data/capture-*.pcap' --out data/windows-real.csv
 ## Detector
 
 Trained on the normal reference file only (2 h = 121 windows, all 10 numeric
-features, standardized with training statistics). On this real normal data
-the silhouette rule picks **k = 3** (mean silhouette 0.826 ≥ 0.5); the alert
-threshold is the 0.99-quantile of the training distances (**3.401**).
-Synthetic selftest (`detect_kmeans.py --selftest`): recall 98% on injected
-attacks, false-alarm rate 1.45% on normal.
+features, standardized with training statistics). On this normal data the
+silhouette rule picks **k = 2** (mean silhouette 0.912 ≥ 0.5): the head/tail
+*partial* windows (window boundaries cut the first/last ~20 s of traffic)
+split off as a tiny second regime, while the 119 full windows form one tight
+cluster. The alert threshold is the 0.99-quantile of the training distances
+(**5.025**). Synthetic selftest (`detect_kmeans.py --selftest`): recall 98%
+on injected attacks, false-alarm rate 1.45% on normal.
 
 ## Scenario injection vs normal baseline
 
@@ -52,11 +54,11 @@ Window means, 2 h per file (`just sim-all 2` prints this table):
 
 | scenario | traffic change | target feature | normal | scenario | divergence |
 |---|---|---|---|---|---|
-| poll-storm | poll interval ÷ 10 | `n_req` | 33 | 328 | ×9.9 ↑ |
-| write-flood | FC6 write every ~2 s | `n_write_fc` | 0.12 | 30.2 | ×260 ↑ |
-| off-schedule | poll gaps uniform 0.2–6 s | `poll_gap_cv` | 0.33 | 0.65 | ×1.9 ↑ |
-| rogue-master | 2nd source IP at 1 s | `n_masters` | 1.0 | 2.0 | invariant breach |
-| exception-storm | ~1/3 requests excepted | `n_except` | 0.0 | 11.0 | new signal |
+| poll-storm | one poller's period ÷ 10 (hmi-1: 2 s → 0.2 s) | `n_req` | 436 | 1909 | ×4.4 ↑ |
+| write-flood | FC6 write every ~2 s | `n_write_fc` | 0.11 | 30.6 | ×286 ↑ |
+| off-schedule | historian's request gaps uniform 0.2–6 s | `poll_gap_cv` | 3.84 | 2.36 | ×0.62 ↓ |
+| rogue-master | extra 5th source IP, 1 s loop on one PLC | `n_masters` | 4.1 | 5.1 | +1 rogue src |
+| exception-storm | ~1/3 requests excepted | `n_except` | 0.0 | 145.2 | new signal |
 
 ![features](plots/features-scenarios-vs-normal.png)
 
@@ -66,42 +68,53 @@ One model (above), each file scored as-is via `--train-file`:
 
 | file scored | windows | alerts | alert rate | mean score |
 |---|---|---|---|---|
-| normal | 121 | 2 | 1.7% | 0.6 |
-| poll-storm | 121 | 121 | 100% | 193 |
-| write-flood | 121 | 121 | 100% | 86 |
-| off-schedule | 121 | 121 | 100% | 22 |
-| rogue-master | 121 | 121 | 100% | 38 |
-| exception-storm | 121 | 120 | 99.2% | 11 |
+| normal | 121 | 2 | 1.7% | 1.4 |
+| poll-storm | 121 | 121 | 100% | 100 |
+| write-flood | 121 | 121 | 100% | 99 |
+| off-schedule | 121 | 121 | 100% | 15 |
+| rogue-master | 121 | 121 | 100% | 11 |
+| exception-storm | 121 | 121 | 100% | 145 |
 
 ![scores](plots/scores-kmeans.png)
 ![alert rates](plots/alert-rates.png)
 
 Notes on the numbers:
 
-- The two normal alerts and the single exception-storm miss are borderline
-  windows (e.g. the missed one has only 3 exception responses), consistent
-  with the 1%-quantile threshold budget.
-- off-schedule is the weakest injection (cv ×1.9; per-window distributions
-  overlap normal tails) — it is still detected in every window here, but a
-  cv-only detector would see marginal windows. poll-storm raises `poll_gap_cv`
-  as a side effect (0.68), so `poll_gap_cv` alone cannot separate those two
-  scenarios; the multi-feature distance handles it.
+- The two normal alerts are the expected borderline windows: window 120 is
+  the run's partial tail (20 s of traffic, `n_req` z = −4.0) and window 13 is
+  one of the rare operator-action windows (`n_write_fc` = 1, `n_masters` = 5
+  — the op console IP), consistent with the 1%-quantile threshold budget.
+- off-schedule is now the subtle injection: the pooled `poll_gap_cv` drops
+  (×0.62) rather than rises, because normal's pooled gap variance is
+  dominated by the historian's two ~30 s sweep gaps per window — once the
+  historian polls often-but-irregularly (gaps uniform 0.2–6 s), those
+  extremes leave the pool. It is still detected in every window (mean score
+  15 vs threshold 5.0); a cv-only detector reading "cv must go UP" would
+  miss it, the multi-feature distance does not.
+- poll-storm raises `poll_gap_cv` as a side effect (3.84 → 7.89), so
+  `poll_gap_cv` alone cannot separate those two scenarios; the
+  multi-feature distance handles it.
+- rogue-master adds a single 5th source IP polling one PLC at 1 s, so `n_req`
+  moves only ×1.14 — the invariant breach is `n_masters` (4.1 → 5.1 in every
+  window).
 
-## Real-lab validation
+## Fleet-capture alignment
 
-120 s capture of the live containerlab lab (`just up && just capture 120`),
-featurized with the same `featurize.py` (69 request/response pairs incl. one
-operator setpoint write, 3 windows):
+120 s merged fleet capture (2026-12-04, `just up && just capture 120`),
+featurized with the same `featurize.py`, vs the fleet-shaped simulator
+normal (2 h means):
 
-| feature (window mean) | real lab capture | simulator normal |
+| feature (window mean) | real fleet capture | simulator normal |
 |---|---|---|
-| `n_req` | 23 | 33 |
+| `n_req` | 283 | 436 |
 | `n_except` | 0.0 | 0.0 |
-| `n_write_fc` | 0.33 | 0.12 |
-| `n_masters` | 1.0 | 1.0 |
-| `poll_gap_mean_s` | 1.78 | 1.80 |
-| `poll_gap_cv` | 0.35 | 0.33 |
+| `n_write_fc` | 0.0 | 0.11 |
+| `n_masters` | 3.33 | 4.1 |
+| `poll_gap_mean_s` | 0.35 | 0.46 |
+| `poll_gap_cv` | ≈ 2.7–3.9 (longer capture) | 3.84 |
 
-Captured windows land in the simulator's normal magnitudes (lower `n_req`
-only reflects uneven window boundaries in the short capture), so features and
-detector apply unchanged to live traffic.
+Same order of magnitude on every feature. The capture's slightly lower
+`n_req`/`n_masters` (3.33 < 4) reflect poller ramp-up at the capture edges —
+windows where not all four pollers were active yet — while the simulator
+runs every poller for the full 2 h. The fleet-shaped simulator is therefore
+a usable stand-in for live traffic; features and detector apply unchanged.

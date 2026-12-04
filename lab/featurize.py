@@ -433,12 +433,18 @@ def selftest() -> None:
 
         import simulate
 
-        sim = simulate.generate_events(_random.Random(1), 10 / 60, 2.0, "normal",
+        sim = simulate.generate_events(_random.Random(1), 10 / 60, "normal",
                                        simulate.DEFAULT_START_TS)
         rows = build_windows([flag_pairs(e) for e in sim], WINDOW_S)
-        assert 1.7 < rows[0]["poll_gap_mean_s"] < 2.05, rows[0]
-        assert rows[0]["n_masters"] == 1 and rows[0]["n_except"] == 0
-        assert rows[0]["n_write_fc"] in (0, 1, 2)
+        # fleet-shaped normal: 4 poller masters, ~440 requests/window,
+        # burst-pooled gaps (mean < 1 s, cv > 2), no exceptions,
+        # ~1 operator write in 10 min
+        full = rows[1]  # rows[0] is the partial head window
+        assert 350 < full["n_req"] < 550, full
+        assert full["n_masters"] in (4, 5) and full["n_except"] == 0, full
+        assert full["n_write_fc"] in (0, 1), full
+        assert 0.2 < full["poll_gap_mean_s"] < 0.8, full
+        assert 2 < full["poll_gap_cv"] < 5, full
 
     print("featurize selftest OK")
 

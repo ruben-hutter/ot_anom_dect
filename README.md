@@ -29,24 +29,28 @@ scenarios) and window features. Details: `lab/README.md`.
 | `lab/gen_topology.py` | the fleet definition + generator: emits the clab YAML and the node facts the justfile loops over (single source of truth) |
 | `lab/node.Dockerfile` | node image: debian:bookworm-slim + python3-pymodbus + tcpdump → `ot-anom-node:latest` (built by `just up` when missing) |
 | `lab/modbus/` | the pymodbus scripts bind-mounted into the nodes: `server.py` (PLC + process sim + request log, fully parameterized per PLC), `master.py` (multi-target HMI/SCADA scan-loop poller), `op.py` (operator setpoint write) |
-| `lab/simulate.py` | **offline** traffic simulator → `events.jsonl` (pinned contract): normal + 5 anomaly scenarios, deterministic per `--seed` |
+| `lab/simulate.py` | **offline** fleet-shaped traffic simulator → `events.jsonl` (pinned contract): the 4 pollers scan their target lists in fixed-period bursts, normal + 5 anomaly scenarios, deterministic per `--seed` |
 | `lab/featurize.py` | **offline** featurizer → `windows.csv` (pinned schema) from `events.jsonl` and/or pcaps (host-side tshark) |
 | `lab/detect_kmeans.py` | **offline** one-class k-means detector → `alerts CSV` (`window_id,score,alert`); train on a normal reference (`--train-file`) or on the head of the input; `--selftest` included |
 | `reports/` | results report with plots (`results-kmeans.md`), detector method doc (`detect-kmeans.md`), plot script |
 | `docs/primer-modbus-kmeans.md` | **read this**: Modbus TCP + k-means onboarding for this project |
 | `flake.nix` + `flake.lock` + `.envrc` | reproducible dev shell (nix + direnv) |
 
-The offline simulator (`lab/simulate.py`) models the original 1-PLC lab's
-traffic shape; the deployed fleet's normal magnitudes differ (multi-master,
-scan bursts) — see `lab/README.md` for measured numbers.
+The offline simulator (`lab/simulate.py`) models the deployed fleet's traffic
+shape — the 4 pollers from `gen_topology.py` walk their target lists in
+fixed-period scan bursts (2/3/5/30 s), rare operator FC6 writes round it off —
+so simulator `normal` now matches the real fleet's magnitudes (multi-master,
+~436 requests/window, burst-pooled poll gaps); see `lab/README.md` for the
+measured numbers.
 
 ## Results
 
-The detector flags **99–100% of windows** in all five injected scenarios
+The detector flags **100% of windows** in all five injected scenarios
 (poll storm, write flood, off-schedule polling, rogue master, exception
-storm) at a **1.7% alert rate on normal** traffic; features extracted from a
-real 120 s lab capture match the simulator's normal magnitudes. Tables,
-plots and one-command reproduction: [`reports/results-kmeans.md`](reports/results-kmeans.md).
+storm) at a **1.7% alert rate on normal** traffic; the simulator's normal
+magnitudes now land in the fleet-capture ballpark (multi-master scan
+bursts, not the old 1-PLC heartbeat). Tables, plots and one-command
+reproduction: [`reports/results-kmeans.md`](reports/results-kmeans.md).
 
 Goal: a solid, well-evaluated k-means (and beyond) detector for Modbus TCP
 traffic.
