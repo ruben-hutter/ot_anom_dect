@@ -27,11 +27,10 @@
           pkgs = nixpkgs.legacyPackages.${system};
           # nixpkgs installs the binary as `containerlab`; the lab invokes
           # `clab`. clab deploys need root: hosts typically provide a
-          # setuid-root binary (host /usr/bin/containerlab; the dev container
-          # gets one in /usr/local/bin via .devcontainer/post-create.sh).
-          # Prefer a setuid copy when one is on PATH — the nix store is
-          # read-only, so the flake's own binary cannot carry the bit — else
-          # fall back to the pinned nixpkgs binary.
+          # setuid-root binary (host /usr/bin/containerlab). Prefer a
+          # setuid copy when one is on PATH — the nix store is read-only,
+          # so the flake's own binary cannot carry the bit — else fall
+          # back to the pinned nixpkgs binary.
           clab = pkgs.writeShellScriptBin "clab" ''
             while IFS= read -r b; do
               [ -u "$b" ] && exec "$b" "$@"
@@ -53,7 +52,7 @@
               py
               pkgs.just             # lab orchestration (lab/justfile)
               pkgs.wireshark-cli    # tshark, pcap inspection from the host
-              pkgs.containerlab     # lab deploy; flake-pinned so the dev container gets the same clab
+              pkgs.containerlab     # lab deploy; flake-pinned for reproducibility
               clab                  # ... as `clab`, setuid-dispatching (see above)
             ];
             shellHook = ''
