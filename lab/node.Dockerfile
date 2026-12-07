@@ -1,7 +1,8 @@
 # ot-anom lab node image: debian + pymodbus (PLC/poller scripts) + tcpdump
 # (capture). Baked once so `just up` doesn't apt-get-install in every node —
 # the README's "bake an image when the lab grows" promise.
-# Build: cd lab && just image   (just up builds it automatically if missing)
+# Build: cd lab && docker build -t ot-anom-node:latest -f node.Dockerfile .
+# (just up builds it automatically when missing)
 # Digest pin 2026-12-10: reproducible lab rebuilds (bump the pin deliberately).
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
