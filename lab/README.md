@@ -57,19 +57,19 @@ copies of the same conversation (see `PLCS` in `gen_topology.py`). Examples:
 
 `just up` builds `ot-anom-node:latest` from `node.Dockerfile` when missing
 (digest-pinned debian:bookworm-slim + python3-pymodbus + tcpdump — no
-per-node apt-get at deploy). Build it manually with `just image`.
+per-node apt-get at deploy). Rebuild after changing `node.Dockerfile`:
+`docker build -t ot-anom-node:latest -f node.Dockerfile .` (or delete the
+image — `just up` rebuilds it when missing).
 
 ## Recipes (`just`, run from this directory)
 
 | Recipe | What it does |
 |---|---|
-| `just image` | build the node image `ot-anom-node:latest` (auto-done by `up` when missing) |
-| `just up` | deploy all 16 containers and auto-start the PLC sims (topology `exec` lines) |
+| `just up` | deploy all 16 containers (builds the node image when missing) and auto-start the PLC sims (topology `exec` lines) |
 | `just hello` | smoke test **every PLC**: operator FC6 setpoint write + FC4/FC3 read-back via `op-1` |
 | `just run [secs=30]` | start all 4 pollers for `secs`, then show excerpts across the fleet |
 | `just sp [tenths=250] [plc=plc-01] [op=op-1]` | operator writes the setpoint, e.g. `just sp 300 plc-07 op-2` |
 | `just capture [secs=30]` | tcpdump port 502 on **all** PLCs + run the pollers → per-PLC pcaps in `data/capture-<ts>/` and a merged fleet view `data/capture-<ts>.pcap` |
-| `just servers` | (re)start the PLC sim processes (normally auto-started by `up`) |
 | `just down` | tear down |
 | `just check` | run all offline selftests (generator, simulator, featurizer, detector) |
 | `just topology` | regenerate `clab-ot-anom.clab.yml` from `gen_topology.py` |

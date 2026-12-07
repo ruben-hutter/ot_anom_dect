@@ -74,8 +74,7 @@ KINDS = {"plc": list(PLCS), "master": list(MASTERS), "op": OPS,
 
 
 def server_cmd(name: str) -> str:
-    """Full server.py command line for one PLC (used by the YAML exec line
-    and by `just servers`)."""
+    """Full server.py command line for one PLC (the YAML exec line runs it)."""
     p = PLCS[name]
     return (
         f"python3 /opt/modbus/server.py --name {name}"
