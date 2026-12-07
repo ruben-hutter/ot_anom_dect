@@ -101,8 +101,8 @@ python3 lab/detect_iforest.py \
 python3 lab/detect_iforest.py --selftest
 ```
 
-Notes for the real `windows.csv` (produced by the `feat/anom-data`
-featurizer): rows are sorted by `t_start` when numeric; empty cells (e.g.
+Notes for the real `windows.csv` (produced by the offline featurizer,
+`lab/featurize.py`): rows are sorted by `t_start` when numeric; empty cells (e.g.
 `poll_gap_cv` when a window has <2 reads) are filled with the train mean
 (z=0, neutral); all-empty-in-train features are dropped with a warning.
 Expect the first ~50 % of windows to be the assumed-normal training period —

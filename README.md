@@ -2,7 +2,8 @@
 
 Simulate Modbus TCP traffic in a small containerlab network, capture it,
 and detect anomalies with one-class k-means over 60 s traffic windows.
-Current results: [`reports/results-kmeans.md`](reports/results-kmeans.md).
+Current results: the three-way benchmark alert map
+([`reports/benchmark-overview.png`](reports/benchmark-overview.png)).
 
 ## Start in 3 commands
 
@@ -33,7 +34,7 @@ scenarios) and window features. Details: `lab/README.md`.
 | `lab/featurize.py` | **offline** featurizer → `windows.csv` (pinned schema) from `events.jsonl` and/or pcaps (host-side tshark) |
 | `lab/detect_kmeans.py` | **offline** one-class k-means detector → `alerts CSV` (`window_id,score,alert`); train on a normal reference (`--train-file`) or on the head of the input; `--selftest` included |
 | `lab/benchmark.py` | **offline** three-way detector benchmark (k-means vs Isolation Forest vs EWMA): one labeled timeline, identical split for all detectors → alert-map dashboard + plots |
-| `reports/` | results report with plots (`results-kmeans.md`), benchmark alert map (`benchmark-overview.png`), detector method docs (`detect-*.md`), plot scripts |
+| `reports/` | benchmark alert map (`benchmark-overview.png`) + diagnostic plots (`plots/`), detector method docs (`detect-*.md`), and the script that regenerates the graphics |
 | `docs/primer-modbus-kmeans.md` | **read this**: Modbus TCP + k-means onboarding for this project |
 | `flake.nix` + `flake.lock` + `.envrc` | reproducible dev shell (nix + direnv) |
 
@@ -45,13 +46,6 @@ so simulator `normal` now matches the real fleet's magnitudes (multi-master,
 measured numbers.
 
 ## Results
-
-The detector flags **100% of windows** in all five injected scenarios
-(poll storm, write flood, off-schedule polling, rogue master, exception
-storm) at a **1.7% alert rate on normal** traffic; the simulator's normal
-magnitudes now land in the fleet-capture ballpark (multi-master scan
-bursts, not the old 1-PLC heartbeat). Tables, plots and one-command
-reproduction: [`reports/results-kmeans.md`](reports/results-kmeans.md).
 
 **Three-way benchmark** (`cd lab && just benchmark`): k-means, Isolation
 Forest and EWMA score the identical labeled timeline — 8 h of fleet-shaped
@@ -68,7 +62,10 @@ still ranks four of the five episodes above the training traffic, but its
 q99-of-train threshold saturates near the training maximum: only 10 of 300
 anomaly windows are flagged (9 of them poll-storm), and exception-storm no
 longer separates on the score itself. Larger diagnostic plots are in
-[`reports/plots/`](reports/plots/).
+[`reports/plots/`](reports/plots/); detector methods and rationale:
+[`reports/detect-kmeans.md`](reports/detect-kmeans.md),
+[`reports/detect-iforest.md`](reports/detect-iforest.md),
+[`reports/detect-ewma.md`](reports/detect-ewma.md).
 
 ![Per-minute alert map: which detector flagged which unusual traffic](reports/benchmark-overview.png)
 

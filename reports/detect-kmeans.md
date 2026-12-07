@@ -109,18 +109,29 @@ triples the correlated count features to z≈6, which sits near the threshold
 set by rare-but-normal write/exception training windows. Other seeds behave
 the same (FAR 0.85–1.45%, recall 98%).
 
-## Running on real data (when `feat/anom-data` lands)
+## Running on real data
 
 ```sh
-direnv allow                       # once, at the worktree root
+direnv allow                       # once, at the repo root
 python3 lab/detect_kmeans.py --in lab/data/windows.csv --out lab/data/alerts-kmeans.csv
 # optional: keep the fitted baseline for later scoring
 python3 lab/detect_kmeans.py --in lab/data/windows.csv --out lab/data/alerts-kmeans.csv \
     --model-out lab/data/kmeans-model.joblib
 ```
 
-Useful flags: `--train-fraction 0.5`, `--threshold-quantile 0.99`,
-`--kmax 3`, `--k <int>` (force), `--features col1,col2`, `--seed`.
+Per-scenario scoring — train on a normal reference only, score any input
+as-is (e.g. the offline simulator's scenario files from `just sim-all`):
+
+```sh
+python3 lab/detect_kmeans.py --in lab/data/sim-poll-storm-windows.csv \
+    --train-file lab/data/sim-normal-windows.csv \
+    --out lab/data/alerts-poll-storm.csv --model-out lab/data/model-poll-storm.joblib
+```
+
+Useful flags: `--train-fraction 0.5`, `--train-file <normal windows.csv>`
+(train on a normal-only reference, score every row of `--in`),
+`--threshold-quantile 0.99`, `--kmax 3`, `--k <int>` (force),
+`--features col1,col2`, `--seed`.
 No pytest in this repo — `--selftest` **is** the test suite:
 
 ```sh
@@ -128,8 +139,8 @@ python3 lab/detect_kmeans.py --selftest     # must exit 0
 ```
 
 Alerts output is the shared detector contract `window_id,score,alert`, so it
-can be diffed against the Isolation-Forest/EWMA detectors from
-`feat/anom-methods` on identical inputs.
+can be compared with the Isolation-Forest/EWMA detectors on identical inputs
+(`just benchmark`).
 
 ## Known limitations
 

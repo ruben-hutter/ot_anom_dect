@@ -123,8 +123,8 @@ python3 lab/detect_ewma.py \
 python3 lab/detect_ewma.py --selftest
 ```
 
-Notes for the real `windows.csv` (produced by the `feat/anom-data`
-featurizer): rows are sorted by `t_start`; empty cells (`poll_gap_*` when a
+Notes for the real `windows.csv` (produced by the offline featurizer,
+`lab/featurize.py`): rows are sorted by `t_start`; empty cells (`poll_gap_*` when a
 window has <2 reads) are filled with the train mean (neutral). The first
 `--train-fraction` of the capture must be a clean baseline period. If the lab
 ever legitimately runs with two masters, `n_masters` stops being an invariant
