@@ -1,49 +1,14 @@
 #!/usr/bin/env python3
-"""Offline Modbus/TCP traffic simulator for the ot-anom lab (fleet-shaped).
+"""Offline fleet-shaped Modbus/TCP traffic simulator -> events.jsonl.
 
-Generates `events.jsonl` directly — no docker, no networking, no pymodbus.
-The *traffic shape* mirrors the deployed 10-PLC fleet (gen_topology.py is the
-single source of truth for pollers/profiles): the 4 pollers run fixed-period
-scan loops over their target lists — one FC4 read per PLC per cycle
-(ir[0..1] = PV + heater, count 2), plus an FC3 setpoint check (hr[0], count 1)
-every Nth cycle, exactly like modbus/master.py walks its poll table:
-
-    hmi-1        every  2 s over plc-01..05, FC3 every 10th cycle
-    hmi-2        every  3 s over plc-06..10, FC3 every 10th cycle
-    scada-1      every  5 s over all 10 PLCs,  FC3 every  5th cycle
-    historian-1  every 30 s over all 10 PLCs, FC4 only (never reads setpoints)
-
-Requests inside one burst follow each other at sub-10 ms gaps; the poller
-sleeps out the rest of its scan period (master.py pacing). Rare operator FC6
-setpoint writes (~1 per 10 min, from an op console IP, with an op.py-style
-FC4/FC3 read-back) round it off. Register *values* come from per-PLC
-heated-loop process sims using the fleet's process profiles (same formula as
-modbus/server.py run_process), so simulated payloads look like real captures.
-
-Poller/PLC IPs are synthetic but distinct per node — the featurizer only
-cares about distinctness of src/dst, not the exact host numbers (the deployed
-fleet lives on the same 172.27.100.0/24 mgmt subnet).
-
-Output is the pinned events contract — one request/response pair per line,
-keys in this exact order:
-
-    {"ts": 1765000000.5, "src": "172.27.100.11", "dst": "172.27.100.101",
-     "unit_id": 1, "fc": 4, "addr": 0, "count": 2, "values": [213, 1],
-     "exception": false}
-
-Anomaly scenarios (--scenario, deterministic given --seed) each target one
-window feature (see featurize.py):
-
-    normal           fleet baseline, as above
-    poll-storm       one poller's period / 10 (hmi-1: 2 s -> 0.2 s)  -> n_req
-    write-flood      operator FC6 write every ~2 s                   -> n_write_fc
-    off-schedule     one poller's request gaps uniform 0.2-6 s       -> poll_gap_cv
-                     (historian-1; the pooled cv DROPS vs normal, because
-                     normal's pooled gap variance is dominated by the
-                     historian's two ~30 s sweep gaps per window — the
-                     featurizer pools gaps per master, see lab/README.md)
-    rogue-master     extra src IP with its own 1 s loop on one PLC   -> n_masters
-    exception-storm  ~1/3 of requests answered with exceptions       -> n_except
+No docker/networking: the 4 pollers from gen_topology.py run fixed-period
+scan loops over their target lists (one FC4 read per PLC per cycle, FC3
+setpoint check every Nth cycle, sub-10 ms gaps inside a burst), rare operator
+FC6 writes round it off, register values come from per-PLC heated-loop
+process sims; poller/PLC IPs are synthetic but distinct per node.
+Deterministic per --seed. --scenario injects one anomaly feature each:
+normal | poll-storm | write-flood | off-schedule | rogue-master |
+exception-storm (traffic shapes: lab/README.md).
 
     python3 simulate.py --hours 1 --scenario normal --out data/sim-normal.jsonl
     python3 simulate.py --selftest

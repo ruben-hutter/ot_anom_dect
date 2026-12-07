@@ -1,42 +1,15 @@
 #!/usr/bin/env python3
 """Isolation Forest detector for Modbus lab traffic windows.
 
-Interpretable tree-ensemble complement to the k-means detector: no spherical
-cluster assumption, handles feature interactions, fully offline (sklearn only).
+sklearn IsolationForest on train-split z-scored features (n_estimators=200,
+max_samples = full train split — 256-point subsamples starve the tails);
+score = -score_samples, alert = score > q99 of TRAIN scores (~1% false-alarm
+budget). Sees all 10 numeric schema columns; blind to constant-in-train
+features and to drift — that is detect_ewma.py's job. Method, parameters,
+limitations: reports/detect-iforest.md.
 
-Method
-------
-1. Load ``windows.csv`` (pinned schema, 60 s windows), keep the numeric
-   feature columns, fill missing cells with the TRAIN mean of the feature
-   (poll_gap_* is undefined for windows with <2 reads).
-2. Standardize features with a StandardScaler fitted on the training split
-   only (first ``--train-fraction`` of the file, chronologically).
-3. Fit sklearn IsolationForest on the standardized training split
-   (n_estimators=200, contamination="auto", max_samples=full train).
-   ``contamination`` is irrelevant for scoring; we set our own threshold.
-   ``max_samples`` is deliberately the full training split (capped at 4096):
-   sklearn's default 256-point subsamples starve the tails on small window
-   counts and let ordinary edge-of-range windows score like true outliers.
-4. score = -score_samples (higher = more anomalous). Alert threshold =
-   ``--threshold-quantile`` quantile (default 0.99) of the TRAIN scores, so
-   by construction only ~1% of normal train windows would alert.
-5. Write ``window_id,score,alert`` for every window and print the top-10
-   offenders with their dominant per-feature z-scores.
-
-Output rows cover ALL windows (train rows are in-sample and optimistically
-normal); evaluation should use the scored/test half — the --selftest does.
-
-Usage
------
     python3 lab/detect_iforest.py --in lab/data/windows.csv --out lab/data/alerts-iforest.csv
     python3 lab/detect_iforest.py --selftest
-
-Known limitation (by design, see reports/detect-iforest.md): a feature that
-is constant in train (e.g. n_masters==1) is never split by the fitted trees,
-so IsolationForest is blind to it; an anomaly that shows in exactly ONE
-feature with everything else typical also cannot clear a train-quantile
-threshold; gradual drift escapes a point-outlier detector. All three are the
-EWMA detector's job.
 """
 from __future__ import annotations
 

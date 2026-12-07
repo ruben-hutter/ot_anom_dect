@@ -1,32 +1,13 @@
 #!/usr/bin/env python3
-"""Modbus TCP slave for the ot-anom OT lab: PLC + simulated process.
+"""Modbus TCP slave for one lab PLC (unit id 1) + heated-loop process sim.
 
-Emulates a temperature-control PLC (defaults match the original 1-node lab):
-
-    register map (unit id 1)
-    -------------------------------------------------------------
-    ir[0]  process value PV, temperature in tenths of °C   read-only
-    ir[1]  heater output state, 0/1                        read-only
-    hr[0]  setpoint SP, temperature in tenths of °C        read/write
-           (the HMI/operator writes this; default 250 = 25.0 °C)
-
-A ~1 Hz simulation thread runs a heated loop with a hysteresis thermostat:
-
-    PV += loss*(ambient - PV) + heat_gain*heater + noise
-    heater ON  when PV <  SP - hysteresis
-    heater OFF when PV >= SP + hysteresis
-
-The thread updates the input registers DIRECTLY on the data block, bypassing
-LoggingSlaveContext, so the server log stays wire-traffic-only: `served` /
-`applied` lines are emitted exclusively for real Modbus requests.
-
-Every process parameter is a CLI flag so the fleet generator
-(lab/gen_topology.py) can give each PLC its own dynamics — different
-ambient/setpoint/heater/loss/noise/tick — instead of N copies of the same
-conversation. Bare `python3 server.py` behaves exactly like the original
-single-PLC lab.
-
-pymodbus serves one unit id (1).
+Register map: ir[0] = PV (tenths of °C), ir[1] = heater state 0/1,
+hr[0] = setpoint (tenths of °C, read/write). A ~1 Hz sim thread advances a
+heated loop with hysteresis thermostat and writes ir[] directly on the data
+block (bypassing LoggingSlaveContext) so the server log stays
+wire-traffic-only. Every process parameter is a CLI flag so gen_topology.py
+can give each PLC its own dynamics; bare `python3 server.py` matches the
+original 1-PLC lab.
 """
 import logging
 

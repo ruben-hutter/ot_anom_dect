@@ -1,34 +1,13 @@
 #!/usr/bin/env python3
-"""Fleet definition + topology generator for the ot-anom OT lab.
+"""Fleet definition + topology generator: the lab's single source of truth.
 
-Single source of truth for the lab fleet: node names, per-PLC process
-profiles, and poller targets/intervals. It emits clab-ot-anom.clab.yml (the
-committed file that containerlab and the VS Code Containerlab extension
-deploy) and prints the node facts the justfile loops over — so no node name
-or profile is hardcoded twice.
-
-Fleet shape (16 OT devices, all on the pinned 172.27.100.0/24 mgmt network):
-
-  plc-01..plc-10   Modbus TCP PLCs (server.py), each with its own heated-loop
-                   process profile: ambient/setpoint/heater/loss/hysteresis/
-                   noise/tick/registers all differ, so captured "normal" is
-                   not 10 copies of the same conversation.
-  hmi-1, hmi-2     line HMIs: fixed-period scan loops over half the fleet
-                   each (2 s / 3 s).
-  scada-1          site SCADA: slower (5 s) scan over all PLCs.
-  historian-1      logging poller: slowest (30 s) sweep, FC4 only.
-  op-1, op-2       operator consoles (op.py, on demand via `just sp`).
-
-Pollers start on demand (`just run` / `just capture`); the PLC sims are
-started by the topology's exec lines at deploy time.
-
-    python3 gen_topology.py --out clab-ot-anom.clab.yml  # regenerate the YAML
-    python3 gen_topology.py --names plc                  # "plc-01 plc-02 …"
-    python3 gen_topology.py --names master               # poller node names
-    python3 gen_topology.py --names op | all
-    python3 gen_topology.py --masters    # "name|interval|target,target,…" lines
-    python3 gen_topology.py --plc-cmds   # "name|server.py cmdline" lines
-    python3 gen_topology.py --selftest
+Emits clab-ot-anom.clab.yml (deployed by containerlab and the VS Code
+Containerlab extension) and prints the node facts the justfile loops over —
+no node name or per-PLC profile is hardcoded twice. 16 devices: 10 PLCs with
+individual heated-loop process profiles, 4 pollers (hmi-1/hmi-2 2 s / 3 s
+over half the fleet each, scada-1 5 s over all PLCs, historian-1 30 s
+FC4-only), 2 op consoles. Pollers start on demand; PLC sims auto-start via
+the topology's exec lines at deploy.
 """
 from __future__ import annotations
 

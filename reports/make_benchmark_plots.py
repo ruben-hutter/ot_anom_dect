@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
-"""Regenerate the benchmark's graphical outputs from lab/data/bench/.
+"""Regenerate the benchmark graphics from lab/data/bench/ (cd lab && just benchmark).
 
-Inputs (lab/data/bench/, gitignored — regenerate with `cd lab && just benchmark`):
-    lab/data/bench/windows.csv               featurized benchmark timeline
-    lab/data/bench/labels.csv                per-window ground-truth scenario
-    lab/data/bench/alerts-{method}.csv       detector outputs (score,alert)
-    lab/data/bench/benchmark.json            split, thresholds, metrics, spans
-
-Main output: reports/benchmark-overview.png — human-readable alert map with
-one square per 60 s window and plain-English explanations of the strange
-traffic. Supporting diagnostic plots: reports/plots/benchmark-*.png.
+Inputs: the gitignored lab/data/bench/ outputs of benchmark.py (windows.csv,
+labels.csv, alerts-<method>.csv, benchmark.json). Outputs:
+reports/benchmark-overview.png (per-minute alert map) + supporting
+reports/plots/benchmark-*.png.
 """
 
 import json

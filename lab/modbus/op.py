@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Operator console for the mini OT network lab: change the setpoint.
 
-Writes hr[0] (setpoint, tenths of °C) with a single FC6 write, then reads
-back the process value / heater state (FC4) and the new setpoint (FC3) as
-confirmation. This is the rare "operator action" in otherwise read-only
-poll traffic.
+Single FC6 write of hr[0] (setpoint, tenths of °C) + FC4/FC3 read-back as
+confirmation — the rare "operator action" in otherwise read-only poll traffic.
 
     python3 op.py [host] [setpoint-tenths]
 """

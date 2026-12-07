@@ -1,21 +1,14 @@
 #!/usr/bin/env python3
 """HMI/SCADA poller for the ot-anom OT lab.
 
-One persistent Modbus/TCP session per target PLC, polling on a fixed period:
-each scan cycle reads the process value + heater state (FC4) of EVERY target
-in turn (like a SCADA scan loop walking its poll table), and every Nth cycle
-also checks each target's setpoint (FC3). Never writes — operator changes go
-through op.py (`just sp`). This fixed-period, read-mostly, multi-target scan
-pattern is the "normal" traffic baseline for anomaly detection.
+One persistent Modbus/TCP session per target PLC: each scan cycle reads PV +
+heater (FC4) of every target in turn and checks setpoints (FC3) every Nth
+cycle; never writes. This fixed-period, read-mostly, multi-target scan
+pattern is the lab's "normal" traffic baseline. Flaky targets are logged and
+retried next cycle; Ctrl-C ends the poll cleanly.
 
     python3 master.py [host ...] [--targets a,b,c] [--interval SECONDS]
                       [--duration SECONDS] [--fc3-every N]
-
-Targets come from positional args and/or --targets (comma-separated); the
-default is the original single-PLC lab target `modbus-server`. A flaky
-target is logged and retried on the next cycle instead of killing the poller.
-
-Ctrl-C ends the poll cleanly.
 """
 import argparse
 import time

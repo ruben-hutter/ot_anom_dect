@@ -1,43 +1,19 @@
 #!/usr/bin/env python3
 """One-class k-means anomaly detector over 60 s windows of Modbus TCP traffic.
 
-Method (docs/primer-modbus-kmeans.md §3-4):
-  windows.csv -> z-scored features -> k-means fit on NORMAL windows only ->
-  score = Euclidean distance to the nearest centroid ->
-  alert when score > quantile of the TRAINING scores (one-class threshold).
+windows.csv -> z-score with training statistics -> k-means fitted on the
+normal training split only -> score = Euclidean distance to the nearest
+centroid -> alert when score > the --threshold-quantile of TRAIN scores.
+k = 1..kmax is picked on the train split by mean silhouette (best k>=2 only
+if silhouette >= 0.5, else k=1). Two training modes: default trains on the
+head of the file (time-sorted, normal traffic first); --train-file trains on
+ALL rows of a normal-only reference and scores every row of --in. poll_gap_*
+NaNs are imputed with the training-split median. Full method and rationale:
+reports/detect-kmeans.md (approach: docs/primer-modbus-kmeans.md §3-4).
 
-Input is the pinned windows schema (produced by the anom-data pipeline):
-
-    window_id,t_start,t_end,n_req,n_resp,n_except,n_read_fc,n_write_fc,
-    n_other_fc,n_masters,poll_gap_mean_s,poll_gap_cv,n_unique_write_addr
-
-  - t_* are identity/time columns and never enter clustering.
-  - poll_gap_* may be empty (undefined when a window has < 2 read requests);
-    such NaNs are imputed with the TRAINING-split median of that column.
-  - Default (head-split) mode: the file is assumed sorted by time and to start
-    with the normal capture, so the training split is simply the head of the
-    file (first --train-fraction of the rows, in file order).
-  - Reference mode (--train-file <normal windows.csv>): the model trains on
-    ALL rows of the given normal-only file and every row of --in is scored
-    against it. Use this when --in does NOT start with normal traffic, e.g.
-    the per-scenario outputs of `simulate.py --scenario`.
-
-Output is the shared alerts schema all detectors emit:
-
-    window_id,score,alert        (score = distance to nearest centroid, alert 0/1)
-
-k selection (training split only): k = 1..kmax (default 3), scored by mean
-silhouette on the training split; the best k>=2 wins only if its silhouette
-reaches 0.5 (genuinely separated regimes), otherwise the model falls back to
-k=1 -- one-class usage where normal traffic is a single tight cluster.
-Inertia for each k is printed so the elbow is visible too.
-
-Usage:
     python3 lab/detect_kmeans.py --in lab/data/windows.csv --out lab/data/alerts-kmeans.csv
-    python3 lab/detect_kmeans.py --in ... --out ... --model-out lab/data/kmeans-model.joblib
-    python3 lab/detect_kmeans.py --in lab/data/sim-poll-storm-windows.csv \
-        --train-file lab/data/sim-normal-windows.csv --out lab/data/alerts.csv
-    python3 lab/detect_kmeans.py --selftest        # synthetic-data test suite (exits 0 on pass)
+    python3 lab/detect_kmeans.py --in ... --train-file normal-windows.csv --out ...
+    python3 lab/detect_kmeans.py --selftest
 """
 
 from __future__ import annotations

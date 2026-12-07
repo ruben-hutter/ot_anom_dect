@@ -1,30 +1,16 @@
 #!/usr/bin/env python3
 """Window featurizer: events.jsonl and/or pcap capture -> windows.csv.
 
-Turns the pinned events contract (one Modbus request/response PAIR per line,
-see simulate.py) — or a raw pcap, parsed on the host via tshark — into fixed
-time-window features for the anomaly detectors:
-
-    window_id,t_start,t_end,n_req,n_resp,n_except,n_read_fc,n_write_fc,
-    n_other_fc,n_masters,poll_gap_mean_s,poll_gap_cv,n_unique_write_addr
-
-Definitions (pinned; detectors in sibling worktrees are built against them):
-  - fc classes: read = 1,2,3,4 · write = 5,6,15,16 · other = everything else
-  - n_masters: unique request src IPs in the window
-  - poll_gap_*: gaps between consecutive FC3/FC4 read requests from the same
-    master (the HMI heartbeat), pooled across masters; cv = std/mean
-    (population std). Empty cell (not 0) when the window has no such gap.
-  - n_unique_write_addr: distinct addresses written (FC5/6/15/16) in the
-    window
-  - one row per window that contains at least one event; windows are aligned
-    to floor(first_ts / W) * W
-
-pcap input: requests are the frames with tcp dst port 502 (responses come
-FROM the PLC); request/response are paired by (tcp stream, MBAP transaction
-id). Values are taken from the response registers when present, else null.
+One row per 60 s window (>=1 event) over the pinned 13-column schema:
+fc classes read = 1,2,3,4 · write = 5,6,15,16 · other = rest; n_masters =
+unique request src IPs; poll_gap_* = gaps between consecutive FC3/FC4 reads
+of the same master, pooled across masters (empty cell if none). --pcap input
+is parsed on the host via tshark; requests (tcp dst port 502) and responses
+are paired by (tcp stream, MBAP transaction id). Full definitions:
+lab/README.md.
 
     python3 featurize.py --events data/sim-normal.jsonl --out data/windows.csv
-    python3 featurize.py --pcap data/capture-*.pcap --out data/windows.csv
+    python3 featurize.py --pcap 'data/capture-*.pcap' --out data/windows.csv
     python3 featurize.py --selftest
 """
 from __future__ import annotations

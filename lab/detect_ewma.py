@@ -1,54 +1,17 @@
 #!/usr/bin/env python3
 """EWMA control-chart detector for Modbus lab traffic windows.
 
-The classic OT/SPC alarm layer: per-key-feature exponentially weighted moving
-average with control limits learned from the training split. Catches DRIFT
-(gradually worsening poll regularity, creeping write counts) that per-window
-outlier scores (k-means, iforest) can miss, and is trivially explainable to
-an operator ("poll_gap_cv drifted 3 sigma above baseline at 14:32").
+Per-feature EWMA (span 20) with 3-sigma control limits learned from the
+training split — catches DRIFT that per-window outlier scores (k-means,
+iforest) miss. Default features: poll_gap_cv, n_write_fc, n_masters,
+n_except. Features constant in train are charted raw (hard invariants);
+alerts are latched new alarms with a 2-window re-arm dead time; per-window
+comparison uses score > 0 (any chart out of control). Raw series are
+winsorized to ±10 train-sigma so single spikes alarm once and recover.
+Method, parameters, limitations: reports/detect-ewma.md.
 
-Method
-------
-1. Load ``windows.csv`` (pinned schema, 60 s windows), sort chronologically,
-   fill missing cells with the TRAIN mean of the feature (poll_gap_* is
-   undefined for windows with <2 reads).
-2. Default features = poll_gap_cv, n_write_fc, n_masters, n_except:
-     - poll_gap_cv  — heartbeat regularity (jitter/off-schedule/drift)
-     - n_write_fc   — operator writes are rare in a healthy lab; floods stick out
-     - n_masters    — master count is an invariant; one master is "normal"
-     - n_except     — protocol health; a healthy PLC almost never errors
-3. Per feature: winsorize the raw series to mean +/- 10 train-sigma (a single
-   huge spike then moves the chart ~4.4 chart-sigma — enough to alarm at once,
-   and the chart recovers within ~4 windows instead of ringing for half an
-   hour), then EWMA over the whole series (pandas ewm(span=20, adjust=False),
-   warm-started on train so scored windows have no warm-up artifact).
-   Control limits = mean +/- sigma * std of the EWMA series on the TRAIN split
-   (estimated after a 2*span burn-in — the EWMA warm-up transient would
-   otherwise shrink the observed std and tighten the limits).
-   Special case: a feature that is constant in train (e.g. n_masters==1) is a
-   hard invariant — its EWMA is the constant, so we chart the RAW value: any
-   deviation is an immediate breach (zero-variance prior).
-4. Per window: breach = max over features of (|ewma - mean|/std - sigma);
-   score = max(breach, 0); "out of control" = breach > 0.
-   alert = a NEW alarm on some feature chart: like a real SPC alarm panel,
-   one excursion = one alarm — after alarming, a chart only re-arms once it
-   has been back inside its limits for two consecutive windows (standard
-   alarm-management dead time; the recovering chart hovering just below the
-   limit must not re-alarm on jitter). The score column carries the ongoing
-   breach magnitude for per-window comparison.
-5. Write ``window_id,score,alert`` for every window; print breaches per
-   feature with example window ids.
-
-Usage
------
     python3 lab/detect_ewma.py --in lab/data/windows.csv --out lab/data/alerts-ewma.csv
     python3 lab/detect_ewma.py --selftest
-
-Known limitations (see reports/detect-ewma.md): EWMA smoothing means a
-single small deviation (a few sigma in ONE window) may not breach by itself —
-point spikes must be large or persistent; the chart needs chronological
-windows; and a feature with train variance already covering the anomaly
-(e.g. occasional multi-master windows in train) dilutes the invariant.
 """
 from __future__ import annotations
 
