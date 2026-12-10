@@ -3,3 +3,4 @@ data/
 clab-ot-anom/
 __pycache__/
 *.pyc
+*.pcap

@@ -56,8 +56,8 @@ copies of the same conversation (see `PLCS` in `gen_topology.py`). Examples:
 ### Node image
 
 `just up` builds `ot-anom-node:latest` from `node.Dockerfile` when missing
-(debian:bookworm-slim + python3-pymodbus + tcpdump — no per-node apt-get at
-deploy). Build it manually with `just image`.
+(digest-pinned debian:bookworm-slim + python3-pymodbus + tcpdump — no
+per-node apt-get at deploy). Build it manually with `just image`.
 
 ## Recipes (`just`, run from this directory)
 
