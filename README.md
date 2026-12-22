@@ -9,8 +9,11 @@ Full results: [`reports/benchmark.md`](reports/benchmark.md).
 
 ```sh
 direnv allow           # activate the nix dev shell (once, at this root)
-cd lab && just up      # 16 containers: 10 PLCs + 4 pollers + 2 op consoles (first run builds the node image)
+cd lab && just up      # 17 containers: 10 PLCs + 4 pollers + 2 op consoles + ot-switch (SPAN) + passive Zeek sensor
 just run               # all 4 pollers scan the PLC fleet: watch process values move
+just detect &          # live Tier-1 detector tails the sensor's Zeek log (10 min live warmup)
+just inject-flood 120  # unauthorized FC6 writes -> incident bundle in lab/data/tier2-inbox/
+just inbox             # inspect the escalated bundles (alert.json + last 5 min of modbus_detailed.log)
 just down              # tear down
 ```
 
@@ -26,13 +29,16 @@ Details: [`lab/README.md`](lab/README.md).
 
 | Path | What it is |
 |---|---|
-| `lab/justfile` | lab and offline pipeline commands (`up`, `hello`, `run`, `sp`, `capture`, `down`, `topology`, `simulate`, `featurize`, `benchmark`, `check`) |
-| `lab/gen_topology.py` | fleet definition + topology generator (single source of truth): emits `clab-ot-anom.clab.yml` and node facts |
-| `lab/clab-ot-anom.clab.yml` | generated containerlab topology (10 PLCs, 4 pollers, 2 op consoles); edit `gen_topology.py`, run `just topology` |
-| `lab/node.Dockerfile` | node image: digest-pinned debian:bookworm-slim + python3-pymodbus + tcpdump → `ot-anom-node:latest` |
+| `lab/justfile` | lab, sensor and offline pipeline commands (`up`, `hello`, `run`, `sp`, `capture`, `sensor-status`, `sensor-logs`, `train-baseline`, `detect`, `inject-flood`, `inbox`, `down`, `topology`, `simulate`, `featurize*`, `benchmark`, `check`) |
+| `lab/gen_topology.py` | fleet definition + topology generator (single source of truth): emits `clab-ot-anom.clab.yml` (OT data plane, SPAN switch, sensor) and node facts |
+| `lab/clab-ot-anom.clab.yml` | generated containerlab topology (10 PLCs, 4 pollers, 2 op consoles, `ot-switch`, `sensor`); edit `gen_topology.py`, run `just topology` |
+| `lab/node.Dockerfile` | node image: digest-pinned debian:bookworm-slim + python3-pymodbus + tcpdump + iproute2 → `ot-anom-node:latest` |
+| `lab/sensor.Dockerfile` | sensor image: `zeek/zeek` + vendored `cisagov/icsnpp-modbus` scripts, JSON logs, sniffing the SPAN port → `ot-anom-sensor:latest` |
+| `lab/icsnpp/` | vendored icsnpp-modbus Zeek scripts (`modbus_detailed.log` etc.; see `PROVENANCE.md`) |
 | `lab/modbus/` | pymodbus scripts bind-mounted into the nodes: `server.py` (PLC + process sim), `master.py` (scan-loop poller), `op.py` (setpoint write) |
 | `lab/simulate.py` | **offline** continuous fleet-shaped traffic simulator → `events.jsonl` (normal + 6 anomaly scenarios, deterministic per `--seed`) |
-| `lab/featurize.py` | **offline** featurizer → 60 s `windows.csv` (pinned 13-column schema) from `events.jsonl` and/or pcaps (host-side `tshark`) |
+| `lab/featurize.py` | featurizer → 60 s `windows.csv` (pinned 13-column schema) from `events.jsonl`, pcaps (host-side `tshark`) and/or the sensor's Zeek `modbus_detailed.log` (`--zeek`) |
+| `lab/sensor/detector.py` | **live Tier-1 sensor daemon**: tails `modbus_detailed.log`, rolling 5-min JSONL buffer, 60 s windows, k-means + EWMA (pre-trained baseline or live warmup), incident bundles (`alert.json` + `modbus_detailed_5min.jsonl.gz`) → `lab/data/tier2-inbox/` |
 | `lab/detect_kmeans.py` | **offline** one-class k-means detector (`window_id,score,alert`) |
 | `lab/detect_iforest.py` | **offline** Isolation Forest detector (`window_id,score,alert`) |
 | `lab/detect_ewma.py` | **offline** EWMA control-chart detector (`window_id,score,alert`) |

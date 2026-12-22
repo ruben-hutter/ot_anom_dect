@@ -2,17 +2,34 @@
 
 A containerlab network that behaves like a small real installation — **16 OT
 devices**: 10 PLCs with individual process dynamics, 4 pollers (two line
-HMIs, a site SCADA, a historian) and 2 operator consoles, all on the pinned
-`172.27.100.0/24` mgmt network:
+HMIs, a site SCADA, a historian) and 2 operator consoles, wired through an
+**OT data-plane switch with a SPAN port** and watched by a **passive Zeek
+sensor**. Every node is dual-homed: `eth0` on the pinned `172.27.100.0/24`
+mgmt network (docker exec / `just`), `eth1` on the OT data plane
+`172.31.100.0/24` where the Modbus traffic lives:
 
 ```
-   operator (you)                       HMI/SCADA/historian (4 pollers)
-   `just sp 300 plc-07` ──┐        fixed-period FC4 scans, FC3 checks,
-                          ▼        different intervals + target lists
-   ┌───────────────────────────────────────────────────────────────┐
-   │ plc-01 … plc-10 :502  — Modbus TCP PLCs (unit id 1), each     │
-   │ with its own register map + heated-loop process simulation    │
-   └───────────────────────────────────────────────────────────────┘
+   operator (you)                        HMI/SCADA/historian (4 pollers)
+   `just sp 300 plc-07` ──┐         fixed-period FC4 scans, FC3 checks,
+                          ▼         different intervals + target lists
+   ┌──────────────────────────────────────────────────────────────────┐
+   │ plc-01 … plc-10 :502 — Modbus TCP PLCs (unit id 1), each with    │
+   │ its own register map + heated-loop process simulation             │
+   └──────────────────────────────┬───────────────────────────────────┘
+                          eth1    │  eth1                 eth1
+   ┌──────────────────────────────┴───────────────────────────────────┐
+   │ ot-switch — linux bridge br0 (OT data plane 172.31.100.0/24);    │
+   │ clsact ingress mirrors on every OT port = SPAN ──► eth18         │
+   └──────────────────────────────────────────────┬───────────────────┘
+                                                  │ eth18 (mirror only)
+                                   ┌──────────────┴───────────────────┐
+                                   │ sensor — Zeek + icsnpp-modbus,   │
+                                   │ NO IP on the OT plane; JSON logs │
+                                   │ → data/sensor-logs/ (host bind)  │
+                                   └──────────────────────────────────┘
+                                                  │
+                                   sensor/detector.py (Tier-1: k-means + EWMA)
+                                   → data/tier2-inbox/incident-*/ (Tier-2)
 ```
 
 The traffic this fleet generates — multi-master, multi-PLC, read-mostly,
@@ -36,6 +53,8 @@ own PATH and checks the binary's setuid bit itself (the dev shell's
 | `scada-1` | site SCADA (`modbus/master.py`): slower 5 s scan over **all** PLCs, checks setpoints more often. |
 | `historian-1` | logging poller (`modbus/master.py`): slowest sweep (30 s), FC4 only — never reads setpoints. |
 | `op-1`, `op-2` | operator consoles (`modbus/op.py`): rare single FC6 setpoint writes, on demand via `just sp`. |
+| `ot-switch` | OT data-plane switch (node image): `br0` linux bridge over every node's `eth1`; a `clsact` ingress `mirred` filter on each OT port mirrors all traffic to the sensor port (`switch_setup_cmd()` in the generator — a mirror on br0's *egress* would see nothing, forwarded frames bypass it). |
+| `sensor` | passive tap (`ot-anom-sensor:latest`): Zeek 7.2 + vendored `cisagov/icsnpp-modbus` sniffing the mirror port; no IP on the OT plane. JSON logs land in `data/sensor-logs/` on the host (`modbus_detailed.log` is what the detector tails). |
 
 Pollers run on demand (`just run` / `just capture` start them, they exit
 after the duration); the PLC sims run from deploy until `just down`.
@@ -63,23 +82,37 @@ copies of the same conversation (see `PLCS` in `gen_topology.py`). Examples:
 (digest-pinned debian:bookworm-slim + python3-pymodbus + tcpdump — no
 per-node apt-get at deploy). Rebuild after changing `node.Dockerfile`:
 `docker build -t ot-anom-node:latest -f node.Dockerfile .` (or delete the
-image — `just up` rebuilds it when missing).
+image — `just up` rebuilds it when missing). `just up` also builds
+`ot-anom-sensor:latest` from `sensor.Dockerfile` when missing (upstream
+`zeek/zeek` image + the vendored `icsnpp/` scripts installed under
+`share/zeek/site`, a `local.zeek` policy with JSON logging, and
+`zeek -i eth1` as the entry command). Rebuild after changing either:
+`just sensor-build`.
 
 ## Recipes (`just`, run from this directory)
 
 | Recipe | What it does |
 |---|---|
-| `just up` | deploy all 16 containers (builds the node image when missing) and auto-start the PLC sims (topology `exec` lines) |
+| `just up` | deploy all 17 containers (16 OT devices + `ot-switch` + `sensor`; builds both images when missing) and auto-start the PLC sims + Zeek (topology `exec` lines / image CMD) |
 | `just hello` | smoke test **every PLC**: operator FC6 setpoint write + FC4/FC3 read-back via `op-1` |
 | `just run [secs=30]` | start all 4 pollers for `secs`, then show excerpts across the fleet |
 | `just sp [tenths=250] [plc=plc-01] [op=op-1]` | operator writes the setpoint, e.g. `just sp 300 plc-07 op-2` |
-| `just capture [secs=30]` | tcpdump port 502 on **all** PLCs + run the pollers → per-PLC pcaps in `data/capture-<ts>/` and a merged fleet view `data/capture-<ts>.pcap` |
+| `just capture [secs=30]` | tcpdump port 502 on **all** PLCs (`eth1`, the OT plane) + run the pollers → per-PLC pcaps in `data/capture-<ts>/`, a merged fleet view `data/capture-<ts>.pcap`, and a copy of the sensor's `modbus_detailed.log` |
 | `just down` | tear down |
-| `just check` | run all offline selftests (generator, simulator, featurizer, detector) |
+| `just check` | run all offline selftests (generator, simulator, featurizer incl. `--zeek`, detectors, live sensor detector replay/escalation, benchmark) |
 | `just topology` | regenerate `clab-ot-anom.clab.yml` from `gen_topology.py` |
 | `just simulate [hours=1] [scenario=normal]` | **offline**: simulate traffic → `data/sim-<scenario>.jsonl` (no lab needed) |
 | `just featurize <events…> [out]` | **offline**: events.jsonl → `windows.csv` |
 | `just featurize-pcap <pcap…> [out]` | pcap(s) → `windows.csv` (tshark runs on the host; glob ok) |
+| `just featurize-zeek <log…> [out]` | sensor Zeek `modbus_detailed.log` (JSON lines or TSV) → `windows.csv` |
+| `just sensor-status` | sensor container, Zeek log files, SPAN filters on the switch, `modbus_detailed.log` size, inbox count |
+| `just sensor-logs [n=20]` | follow the sensor's live Modbus dissection |
+| `just sensor-build` | rebuild `ot-anom-sensor:latest` |
+| `just train-baseline [log]` | fit the Tier-1 baseline (k-means joblib + EWMA limits JSON) on ≥ 20 min of **normal** sensor traffic → `data/baseline/` |
+| `just detect [args…]` | run the live Tier-1 detector daemon (live warmup by default; `--baseline data/baseline`, `--warmup N`, `--replay --log FILE`) → incident bundles in `data/tier2-inbox/` |
+| `just detect-replay <log> [inbox]` | push a whole sensor log through the detector at once (offline) |
+| `just inject-flood [secs=120] [plc] [op]` | inject an anomaly: unauthorized FC6 setpoint writes every 2 s |
+| `just inbox` | list the incident bundles (detector scores, bundle size) |
 | `just sim-all [hours=0.5]` | **offline**: all 7 scenarios + per-scenario `windows.csv` + feature comparison table |
 | `just benchmark [hours-train=12] [hours-normal-eval=4] [recovery-min=60] [seed=42]` | **offline**: continuous 24 h timeline scored by all three detectors → single report `reports/benchmark.md` + 2 figures |
 
@@ -121,7 +154,8 @@ validate on real captures.
 
 `simulate.py` and `featurize.py` run on the host (no lab, no docker).
 They produce/consume the **pinned data contract** shared by all three
-detectors (`detect_kmeans.py`, `detect_iforest.py`, `detect_ewma.py`):
+detectors (`detect_kmeans.py`, `detect_iforest.py`, `detect_ewma.py`) and by
+the live sensor daemon (`sensor/detector.py`):
 
 **`events.jsonl`** — one Modbus request/response pair per line (ts = request
 time, src = master; `values` from the response, `null` if absent/exception):
@@ -176,7 +210,47 @@ multiple episodes continuously without poller phase resets across boundaries:
 | `exception-storm` | address/FC recon probes (~4.3/min: invalid register reads + FC8/FC43) | `n_except` ↑, `n_other_fc` ↑ |
 | `timing-drift` | gradual zero-mean HMI jitter ramp (0 → ±1.2 s) + creeping exceptions (mean rate unchanged) | slow drift in `poll_gap_cv` & `n_except` |
 
-### `featurize.py` — events/pcap → windows.csv
+### Passive sensor (Zeek + icsnpp-modbus) and the live Tier-1 detector
+
+The sensor never touches the OT data plane: `ot-switch` copies every frame
+its ports receive to the mirror port, and the sensor's `eth1` has no IP — it
+can only listen. Zeek's built-in Modbus parser plus the vendored
+`cisagov/icsnpp-modbus` scripts (see `icsnpp/PROVENANCE.md`) dissect it into
+JSON logs (`modbus_detailed.log`: one record per matched request/response
+pair with `func`, `address`, `quantity`, `request_values`, `response_values`,
+`exception_code`). The log dir is bind-mounted to `data/sensor-logs/`.
+
+`sensor/detector.py` is the **live Tier-1 daemon**: it tails that log (JSON
+lines or Zeek TSV; survives rotation), keeps a rolling 5-minute buffer of
+1-minute JSONL slices (`data/sensor-buffer/`), featurizes every completed
+60 s window with the pinned `windows.csv` contract (`featurize.py`, same
+numbers as `--events`/`--pcap`), and scores it with **k-means** (the
+`detect_kmeans.py` one-class model, z-score + nearest-centroid distance >
+q99 of training scores) and **EWMA** (`detect_ewma.py`'s control chart on
+`poll_gap_cv`, `n_write_fc`, `n_masters`, `n_except`; span 20, 3σ,
+winsorized, latched alarms). Both channels either load a **pre-trained
+baseline** (`just train-baseline` → `data/baseline/{kmeans.joblib,ewma.json}`,
+the exact artifacts `detect_kmeans.py --model-out` / `detect_ewma.py
+--model-out` write) or learn **live** from the first `--warmup` minutes
+(default 15, minimum 10) of observed traffic; the window history persists in
+`data/sensor-state/` so a restart resumes warm.
+
+On a detection (either channel, then a `--cooldown` of 10 min) it writes an
+incident bundle for the (simulated) Tier-2 analyst into `data/tier2-inbox/`:
+
+```
+incident-<utc>/
+├── alert.json                    window features, per-channel score/threshold/z, bundle stats
+└── modbus_detailed_5min.jsonl.gz raw sensor log of the 5 minutes ending at the alerting window
+```
+
+Live check: `just up`, `just run 300 &`, `just detect --warmup 10 --cooldown 2`,
+wait ~11 min, `just inject-flood 120` → `just inbox`. Offline:
+`python3 sensor/detector.py --selftest` (part of `just check`) replays
+simulated normal → write-flood traffic, converted to Zeek JSON lines, through
+both the live-warmup and the pre-trained path and asserts the bundle content.
+
+### `featurize.py` — events/pcap/zeek → windows.csv
 
 `--events x.jsonl` (one or more) reads the contract directly. `--pcap y.pcap`
 (one or more, glob ok) is parsed on the host via
@@ -186,7 +260,13 @@ MBAP transaction id), response register values become `values`. `--window`
 overrides the 60 s default. Fleet captures work as-is: per-PLC pcaps
 (`data/capture-<ts>/<plc>.pcap`) or the merged fleet view
 (`data/capture-<ts>.pcap` — a `data/capture-*.pcap` glob matches only merged
-files, never double-counting the per-PLC ones).
+files, never double-counting the per-PLC ones). `--zeek z.log` reads the
+sensor's `icsnpp-modbus` `modbus_detailed.log` — JSON lines (the sensor's
+`LogAscii::use_json` writer) or Zeek's classic TSV — where each row is
+already a matched request/response pair; symbolic `func` names
+(`READ_INPUT_REGISTERS`, …) are mapped back to numeric function codes, so a
+sensor log and a pcap of the same traffic featurize identically
+(`just featurize-zeek data/sensor-logs/modbus_detailed.log`).
 
 Both scripts self-test: `python3 lab/simulate.py --selftest`,
 `python3 lab/featurize.py --selftest` (featurize's exercises tshark on a

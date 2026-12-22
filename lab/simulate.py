@@ -25,8 +25,8 @@ from pathlib import Path
 
 from gen_topology import MASTERS, PLCS
 
-# --- "wire" identity --------------------------------------------------------
-SUBNET = "172.27.100"
+# --- "wire" identity (mirrors gen_topology.py's OT data plane) ------------
+SUBNET = "172.31.100"   # OT data-plane subnet (mgmt plane is 172.27.100)
 MASTER_IPS = {name: f"{SUBNET}.{11 + i}" for i, name in enumerate(MASTERS)}
 PLC_IPS = {name: f"{SUBNET}.{101 + i}" for i, name in enumerate(PLCS)}
 OP_IP = f"{SUBNET}.31"      # operator console (op.py): source of FC6 writes

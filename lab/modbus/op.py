@@ -8,13 +8,31 @@ confirmation — the rare "operator action" in otherwise read-only poll traffic.
 """
 import sys
 import time
+from pathlib import Path
 
 from pymodbus.client import ModbusTcpClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+try:
+    from gen_topology import ot_ip
+except ImportError:      # standalone use outside the lab tree
+    ot_ip = None
+
+
+def resolve(host: str) -> str:
+    """PLC hostname -> its OT data-plane IP (eth1); pass IPs through."""
+    if ot_ip is not None:
+        try:
+            return ot_ip(host)
+        except KeyError:
+            pass
+    return host
 
 
 def main() -> None:
     host = sys.argv[1] if len(sys.argv) > 1 else "modbus-server"
     sp = int(sys.argv[2]) if len(sys.argv) > 2 else 250
+    host = resolve(host)
 
     client = ModbusTcpClient(host, port=502)
     assert client.connect(), f"connect to {host}:502 failed"

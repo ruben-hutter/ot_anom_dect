@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Window featurizer: events.jsonl and/or pcap capture -> windows.csv.
+"""Window featurizer: events.jsonl, pcap capture, and/or Zeek modbus_detailed.log
+-> windows.csv.
 
 One row per 60 s window (>=1 event) over the pinned 13-column schema:
 fc classes read = 1,2,3,4 · write = 5,6,15,16 · other = rest; n_masters =
 unique request src IPs; poll_gap_* = gaps between consecutive FC3/FC4 reads
 of the same master, pooled across masters (empty cell if none). --pcap input
 is parsed on the host via tshark; requests (tcp dst port 502) and responses
-are paired by (tcp stream, MBAP transaction id). Full definitions:
-lab/README.md.
+are paired by (tcp stream, MBAP transaction id). --zeek input is
+icsnpp-modbus's modbus_detailed.log — JSON lines (the sensor's
+LogAscii::use_json format) or Zeek's classic TSV format — where each row is
+already a matched request/response pair; func names like READ_INPUT_REGISTERS
+are mapped back to numeric fcs. Full definitions: lab/README.md.
 
     python3 featurize.py --events data/sim-normal.jsonl --out data/windows.csv
     python3 featurize.py --pcap 'data/capture-*.pcap' --out data/windows.csv
+    python3 featurize.py --zeek data/sensor-logs/modbus_detailed.log --out data/windows.csv
     python3 featurize.py --selftest
 """
 from __future__ import annotations
@@ -29,6 +34,29 @@ from pathlib import Path
 READ_FCS = {1, 2, 3, 4}
 WRITE_FCS = {5, 6, 15, 16}
 POLL_FCS = (3, 4)  # read fcs that count as HMI heartbeat polls
+
+# icsnpp-modbus logs Modbus function CODES as Zeek's symbolic names
+# (Modbus::function_codes, see base/protocols/modbus/consts.zeek). Map them
+# back so --zeek rows produce identical features to --events/--pcap. Only the
+# subset the lab can emit is listed; unknown-* falls through as None only if
+# truly unparsable (the name always carries the code).
+ZEEK_FUNC_CODES = {
+    "READ_COILS": 1, "READ_DISCRETE_INPUTS": 2, "READ_HOLDING_REGISTERS": 3,
+    "READ_INPUT_REGISTERS": 4, "WRITE_SINGLE_COIL": 5,
+    "WRITE_SINGLE_REGISTER": 6, "READ_EXCEPTION_STATUS": 7,
+    "DIAGNOSTICS": 8, "GET_COMM_EVENT_COUNTER": 11, "GET_COMM_EVENT_LOG": 12,
+    "WRITE_MULTIPLE_COILS": 15, "WRITE_MULTIPLE_REGISTERS": 16,
+    "REPORT_SLAVE_ID": 17, "READ_FILE_RECORD": 20, "WRITE_FILE_RECORD": 21,
+    "MASK_WRITE_REGISTER": 22, "READ_WRITE_MULTIPLE_REGISTERS": 23,
+    "READ_FIFO_QUEUE": 24, "ENCAP_INTERFACE_TRANSPORT": 43,
+    "OBJECT_MESSAGING": 91,
+}
+ZEEK_EXCEPTION_CODES = {
+    "ILLEGAL_FUNCTION": 1, "ILLEGAL_DATA_ADDRESS": 2, "ILLEGAL_DATA_VALUE": 3,
+    "SLAVE_DEVICE_FAILURE": 4, "ACKNOWLEDGE": 5, "SLAVE_DEVICE_BUSY": 6,
+    "MEMORY_PARITY_ERROR": 8, "GATEWAY_PATH_UNAVAILABLE": 10,
+    "GATEWAY_TARGET_DEVICE_FAILED_TO_RESPOND": 11,
+}
 
 HEADER = [
     "window_id", "t_start", "t_end", "n_req", "n_resp", "n_except",
@@ -189,6 +217,117 @@ def load_events_pcaps(paths: list[str]) -> list[dict]:
     events = []
     for p in paths:
         events.extend(frames_to_events(parse_pcap(p)))
+    return events
+
+
+# ----------------------------------------------------------- zeek ingestion
+
+
+def _zeek_row_to_event(row: dict) -> dict | None:
+    """One icsnpp-modbus modbus_detailed.log record -> one contract event.
+
+    The log's rows are request/response PAIRS (icsnpp matches them by
+    conn_id+tid and writes one record per pair; `matched` is false for
+    orphaned requests/responses flushed at connection end). We trust the
+    pairing: id.orig_h is the Modbus CLIENT (master), id.resp_h the server,
+    regardless of which side triggered the write. Unset optional fields are
+    absent (JSON) or "-"/"(empty)" (TSV).
+    """
+    orig_h = row.get("id.orig_h")
+    resp_h = row.get("id.resp_h")
+    if not orig_h or not resp_h:  # not a conn_id record
+        return None
+
+    def val(key):
+        v = row.get(key)
+        if v is None or v in ("-", "(empty)", ""):
+            return None
+        return v
+
+    def to_int(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
+    # ports: prefer the explicit source/destination fields when present
+    # (icsnpp's accurate per-message direction), fall back to id.*
+    orig_p = to_int(val("id.orig_p"))
+    resp_p = to_int(val("id.resp_p"))
+    src_p = to_int(val("source_p"))
+    dst_p = to_int(val("destination_p"))
+    # Modbus TCP servers listen on 502 — orig/resp as logged by Zeek's conn_id
+    # is already client->server; only fall back to port-based guessing when
+    # the ports are missing entirely.
+    src, dst = orig_h, resp_h
+    if orig_p is None and dst_p is not None and dst_p != 502 and src_p == 502:
+        src, dst = resp_h, orig_h  # direction fields say server->client
+
+    fc = None
+    func = val("func")
+    if func is not None:
+        fc = ZEEK_FUNC_CODES.get(func, None) if not func.isdigit() else int(func)
+        if fc is None and func.startswith("unknown-"):
+            fc = to_int(func.split("-", 1)[1])
+    addr = to_int(val("address"))
+    count = to_int(val("quantity"))
+    values = None
+    for key in ("response_values", "request_values"):
+        v = val(key)
+        if v is not None:
+            if isinstance(v, list):
+                values = [int(x) for x in v if str(x).lstrip("-").isdigit()]
+            elif str(v).isdigit():  # TSV writes a count for single-element vectors
+                values = [int(v)]
+            elif isinstance(v, str) and v:
+                values = [int(x) for x in v.split(",") if x.lstrip("-").isdigit()]
+            break
+    exception = val("exception_code") is not None
+    matched = val("matched")
+    _req = True  # a detailed row implies a request was seen (or orphaned resp)
+    _resp = matched is not False and not (values is None and exception)
+    return {
+        "ts": float(row["ts"]), "src": src, "dst": dst,
+        "unit_id": to_int(val("unit")),
+        "fc": fc, "addr": addr, "count": count,
+        "values": values, "exception": exception,
+        "_req": _req, "_resp": _resp,
+    }
+
+
+def load_events_zeek(paths: list[str]) -> list[dict]:
+    """Parse icsnpp-modbus modbus_detailed.log file(s).
+
+    Handles both writer formats: JSON lines (the sensor's LogAscii::use_json)
+    and Zeek's classic TSV (header block #separator/#fields/#types + rows,
+    with '-' for unset fields and vectors comma-joined inside the column).
+    """
+    events = []
+    for p in paths:
+        with open(p) as fh:
+            lines = fh.readlines()
+        if lines and lines[0].startswith("{"):
+            rows = (json.loads(ln) for ln in lines if ln.strip())
+        else:
+            fields = None
+            rows = []
+            for ln in lines:
+                if ln.startswith("#fields"):
+                    fields = ln.rstrip("\n").split("\t")[1:]
+                elif ln.startswith("#") or not ln.strip():
+                    continue
+                elif fields is not None:
+                    vals = ln.rstrip("\n").split("\t")
+                    vals += [""] * (len(fields) - len(vals))  # short rows
+                    rows.append(dict(zip(fields, vals)))
+            if fields is None:
+                sys.exit(
+                    f"featurize: {p} is neither JSON lines nor Zeek TSV "
+                    "(no #fields header) — is this a modbus_detailed.log?")
+        for row in rows:
+            ev = _zeek_row_to_event(row)
+            if ev is not None:
+                events.append(ev)
     return events
 
 
@@ -433,6 +572,85 @@ def selftest() -> None:
         assert 0.2 < full["poll_gap_mean_s"] < 0.8, full
         assert 2 < full["poll_gap_cv"] < 5, full
 
+        # ---- zeek path: JSON + TSV modbus_detailed.log, and a round trip
+        # through the real icsnpp scripts when zeek is on PATH ----
+        A, B, PLC = "10.0.0.1", "10.0.0.2", "10.0.0.10"
+        json_lines = [
+            json.dumps({"ts": t0 + 10.5, "uid": "C1", "id.orig_h": A,
+                        "id.orig_p": 40000, "id.resp_h": PLC, "id.resp_p": 502,
+                        "tid": 1, "unit": 1, "func": "READ_INPUT_REGISTERS",
+                        "address": 0, "quantity": 2, "response_values": [213, 1],
+                        "matched": True}),
+            json.dumps({"ts": t0 + 12.5, "uid": "C1", "id.orig_h": A,
+                        "id.orig_p": 40000, "id.resp_h": PLC, "id.resp_p": 502,
+                        "tid": 2, "unit": 1, "func": "WRITE_SINGLE_REGISTER",
+                        "address": 0, "quantity": 1, "request_values": [260],
+                        "response_values": [260], "matched": True}),
+            json.dumps({"ts": t0 + 14.5, "uid": "C1", "id.orig_h": A,
+                        "id.orig_p": 40000, "id.resp_h": PLC, "id.resp_p": 502,
+                        "tid": 3, "unit": 1, "func": "READ_HOLDING_REGISTERS",
+                        "address": 600, "quantity": 10,
+                        "exception_code": "ILLEGAL_DATA_ADDRESS",
+                        "matched": True}),
+        ]
+        zpath = str(Path(td) / "modbus_detailed.json.log")
+        Path(zpath).write_text("\n".join(json_lines) + "\n")
+        parsed = load_events_zeek([zpath])
+        assert [e["fc"] for e in parsed] == [4, 6, 3], parsed
+        assert [e["addr"] for e in parsed] == [0, 0, 600], parsed
+        assert [e["exception"] for e in parsed] == [False, False, True], parsed
+        assert parsed[0]["values"] == [213, 1] and parsed[1]["values"] == [260], parsed
+        assert all(e["src"] == A and e["dst"] == PLC for e in parsed)
+        rows = build_windows(parsed, WINDOW_S)
+        r = rows[0]
+        assert (r["n_req"], r["n_resp"], r["n_except"]) == (3, 2, 1), r
+        assert (r["n_read_fc"], r["n_write_fc"], r["n_unique_write_addr"]) == (2, 1, 1), r
+
+        # TSV variant: same records in classic Zeek writer format
+        tsv = ("#separator\\x09\n#set_separator\t,\n#empty_field\t(empty)\n"
+               "#unset_field\t-\n#path\tmodbus_detailed\n"
+               "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\t"
+               "tid\tunit\tfunc\taddress\tquantity\trequest_values\t"
+               "response_values\tmodbus_detailed_link_id\tmatched\n"
+               "#types\ttime\tstring\taddr\tport\taddr\tport\tcount\tcount\t"
+               "string\tcount\tcount\tvector[count]\tvector[count]\tstring\tbool\n")
+        tsv += "\t".join([f"{t0 + 10.5}", "C1", A, "40000", PLC, "502", "1", "1",
+                            "READ_INPUT_REGISTERS", "0", "2", "-", "213,1", "-", "T"]) + "\n"
+        tsv += "\t".join([f"{t0 + 12.5}", "C1", A, "40000", PLC, "502", "2", "1",
+                            "WRITE_SINGLE_REGISTER", "0", "1", "260", "260", "-", "T"]) + "\n"
+        tpath = str(Path(td) / "modbus_detailed.tsv.log")
+        Path(tpath).write_text(tsv)
+        tsv_parsed = load_events_zeek([tpath])
+        assert [e["fc"] for e in tsv_parsed] == [4, 6], tsv_parsed
+        assert tsv_parsed[0]["values"] == [213, 1], tsv_parsed
+
+        # end-to-end through the REAL vendored icsnpp scripts + zeek, if
+        # available (nix dev shell has no zeek; the sensor image does)
+        zeek = shutil.which("zeek")
+        if zeek is not None:
+            icsnpp = Path(__file__).parent / "icsnpp"
+            outdir = Path(td) / "zout"
+            outdir.mkdir()
+            proc = subprocess.run(
+                [zeek, "-C", "-r", pcap, "-e",
+                 "redef LogAscii::use_json=T; redef LogAscii::json_timestamps=JSON::TS_EPOCH;",
+                 str(icsnpp)], cwd=outdir, capture_output=True, text=True)
+            zlog = outdir / "modbus_detailed.log"
+            if proc.returncode == 0 and zlog.exists():
+                zev = load_events_zeek([str(zlog)])
+                pcap_set = {(round(e["ts"], 3), e["fc"], e["src"], e["dst"])
+                            for e in parsed if not e["exception"]}
+                # same 4 transactions the pcap path dissects (ts = request time)
+                assert len(zev) == 4, zev
+                for e in zev:
+                    assert e["src"] == master_ip and e["dst"] == plc_ip, e
+                assert [e["fc"] for e in zev] == [4, 3, 6, 3], zev
+                assert [e["exception"] for e in zev] == [False, False, False, True], zev
+                assert [e["values"] for e in zev] == [[213, 1], [250], [260], None], zev
+            else:
+                print(f"featurize selftest: note: zeek present but icsnpp run "
+                      f"failed (rc={proc.returncode}), skipping round trip", file=sys.stderr)
+
     print("featurize selftest OK")
 
 
@@ -440,9 +658,12 @@ def selftest() -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="events.jsonl / pcap -> windows.csv")
+    ap = argparse.ArgumentParser(description="events.jsonl / pcap / zeek log -> windows.csv")
     ap.add_argument("--events", nargs="+", default=[], help="events.jsonl path(s)")
     ap.add_argument("--pcap", nargs="+", default=[], help="pcap path(s) (parsed via tshark)")
+    ap.add_argument("--zeek", nargs="+", default=[], metavar="LOG",
+                    help="icsnpp-modbus modbus_detailed.log path(s); "
+                         "JSON lines or Zeek TSV")
     ap.add_argument("--out", default="-", help="output csv path (default: stdout)")
     ap.add_argument("--window", type=float, default=WINDOW_S,
                     help="window length in seconds (default 60)")
@@ -453,9 +674,10 @@ def main() -> None:
         selftest()
         return
 
-    events = load_events_jsonl(args.events) + load_events_pcaps(args.pcap)
+    events = (load_events_jsonl(args.events) + load_events_pcaps(args.pcap)
+              + load_events_zeek(args.zeek))
     if not events:
-        sys.exit("featurize: no input (use --events and/or --pcap)")
+        sys.exit("featurize: no input (use --events, --pcap and/or --zeek)")
     events.sort(key=lambda e: e["ts"])
     rows = build_windows(events, args.window)
     write_csv(rows, args.out)

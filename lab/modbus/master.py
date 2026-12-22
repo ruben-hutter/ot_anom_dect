@@ -4,16 +4,37 @@
 One persistent Modbus/TCP session per target PLC: each scan cycle reads PV +
 heater (FC4) of every target in turn and checks setpoints (FC3) every Nth
 cycle; never writes. This fixed-period, read-mostly, multi-target scan
-pattern is the lab's "normal" traffic baseline. Flaky targets are logged and
-retried next cycle; Ctrl-C ends the poll cleanly.
+pattern is the lab's "normal" traffic baseline. Targets are resolved to
+their OT data-plane IPs (gen_topology.ot_ip — 172.31.100.x over eth1); bare
+hostnames still work for the 1-PLC smoke-test mode. Flaky targets are logged
+and retried next cycle; Ctrl-C ends the poll cleanly.
 
     python3 master.py [host ...] [--targets a,b,c] [--interval SECONDS]
                       [--duration SECONDS] [--fc3-every N]
 """
 import argparse
+import socket
+import sys
 import time
+from pathlib import Path
 
 from pymodbus.client import ModbusTcpClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+try:
+    from gen_topology import ot_ip
+except ImportError:      # standalone use outside the lab tree
+    ot_ip = None
+
+
+def resolve(host: str) -> str:
+    """PLC hostname -> its OT data-plane IP (eth1); pass IPs through."""
+    if ot_ip is not None:
+        try:
+            return ot_ip(host)
+        except KeyError:
+            pass
+    return host
 
 
 def main() -> None:
@@ -35,7 +56,7 @@ def main() -> None:
     if not targets:
         targets = ["modbus-server"]
 
-    clients = {h: ModbusTcpClient(h, port=502) for h in targets}
+    clients = {h: ModbusTcpClient(resolve(h), port=502) for h in targets}
     print(
         f"polling {', '.join(targets)}:502 every {args.interval:g}s "
         f"for {args.duration:g}s (Ctrl-C to stop)",

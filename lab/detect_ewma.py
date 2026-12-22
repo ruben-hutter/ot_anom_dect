@@ -181,7 +181,11 @@ def main(argv: list[str] | None = None) -> int:
         limits = {
             f: {"mode": d["mode"], "mean": round(d["mu"], 6),
                 "lcl": round(d["lcl"], 6), "ucl": round(d["ucl"], 6),
-                "ewma_std": round(d["sd"], 6)}
+                "ewma_std": round(d["sd"], 6),
+                # raw (unsmoothed) train stats: a live consumer (sensor/detector.py)
+                # needs them to winsorize new windows the same way
+                "raw_mean": round(float(pd.to_numeric(df[f], errors="coerce").iloc[:info["n_train"]].mean()), 6),
+                "raw_std": round(float(pd.to_numeric(df[f], errors="coerce").iloc[:info["n_train"]].std()), 6)}
             for f, d in info["per_feature"].items()
         }
         Path(args.model_out).write_text(json.dumps(
