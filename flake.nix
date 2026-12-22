@@ -13,15 +13,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
-    # containerlab from upstream's own flake: nixos-25.05 is stuck on 0.67.0,
-    # but the VS Code Containerlab extension (0.28.x) needs >= 0.68 for
-    # `deploy --cleanup`, `start`/`stop`, `events` etc. and mis-resolves the
-    # old binary from direnv PATH. Pin the latest release tag; bump with
-    # `nix flake lock --update-input containerlab`.
-    containerlab.url = "github:srl-labs/containerlab/v0.83.0";
   };
 
-  outputs = { self, nixpkgs, containerlab }:
+  outputs = { self, nixpkgs }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: builtins.listToAttrs
@@ -31,28 +25,25 @@
       devShells = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          # clab hard-requires root or SUID on this host (deploying as a
-          # plain docker-group user is rejected: "This containerlab command
-          # requires root privileges or root via SUID"). The nix store is
-          # read-only, so the flake's own binary cannot carry the setuid
-          # bit; hosts typically provide a setuid-root binary instead
-          # (here: /usr/bin/containerlab). Both command names below are
-          # dispatchers: exec the first setuid `containerlab` on PATH, and
-          # fall back to the flake-pinned upstream binary if none exists.
-          # Two dispatchers because tools resolve different names from
-          # PATH: the lab invokes `clab`, while the VS Code Containerlab
-          # extension resolves `containerlab` — both must end up on the
-          # same root-capable binary (version parity matters: extension
-          # 0.28.x needs clab >= 0.68, nixpkgs 25.05 ships 0.67).
-          clabBin = containerlab.packages.${system}.default;
+          # containerlab's deploy/destroy need root or a setuid-root binary
+          # (deploying as a plain docker-group user is rejected: "This
+          # containerlab command requires root privileges or root via SUID").
+          # The nix store is read-only, so it cannot carry the setuid bit and
+          # the flake cannot ship a usable containerlab — the host provides a
+          # setuid-root binary instead (here: /usr/bin/containerlab, 4755).
+          # Both command names below are shims that exec the first setuid-root
+          # `containerlab` on PATH: `clab` because lab/justfile invokes it,
+          # `containerlab` so the long name works in the dev shell too.
           clabDispatchBody = ''
             while IFS= read -r b; do
               [ -u "$b" ] && exec "$b" "$@"
             done < <(type -aP containerlab)
-            exec ${clabBin}/bin/containerlab "$@"
+            msg="no setuid-root containerlab on PATH — install containerlab on the host (https://containerlab.dev/install/); the Nix store cannot carry the setuid bit"
+            echo "''${0##*/}: $msg" >&2
+            exit 1
           '';
           clab = pkgs.writeShellScriptBin "clab" clabDispatchBody;
-          containerlabDispatch = pkgs.writeShellScriptBin "containerlab" clabDispatchBody;
+          containerlab = pkgs.writeShellScriptBin "containerlab" clabDispatchBody;
           py = pkgs.python312.withPackages (ps: with ps; [
             numpy
             pandas
@@ -68,9 +59,8 @@
               py
               pkgs.just             # lab orchestration (lab/justfile)
               pkgs.wireshark-cli    # tshark, pcap inspection from the host
-              containerlabDispatch  # `containerlab` name, setuid-dispatching (picked up by the VS Code extension)
-              clabBin               # flake-pinned containerlab v0.83.0 (nixpkgs 25.05 has 0.67.0, too old for the extension); dispatcher fallback
-              clab                  # ... as `clab`, setuid-dispatching (see above)
+              clab                  # shim -> the host's setuid-root containerlab (see above)
+              containerlab          # ... same shim under the long name
             ];
             shellHook = ''
               echo "ot-anom dev shell: python312 (+pandas/sklearn/pymodbus), just, tshark, clab"

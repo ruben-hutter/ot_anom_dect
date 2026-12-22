@@ -23,7 +23,11 @@ fixed-period — is the "normal" baseline for anomaly detection.
 Node names come from `gen_topology.py` (the single source of truth; it also
 emits `clab-ot-anom.clab.yml`, the file containerlab and the VS Code
 Containerlab extension deploy — don't hand-edit the YAML, run `just topology`
-after changing the generator).
+after changing the generator). The extension resolves `containerlab` from its
+own PATH and checks the binary's setuid bit itself (the dev shell's
+`containerlab` shim doesn't pass), so point the VS Code user setting
+`containerlab.binaryPath` at the host's setuid-root binary
+(`/usr/bin/containerlab` here) rather than relying on the dev shell's PATH.
 
 | Nodes | What they run |
 |---|---|
