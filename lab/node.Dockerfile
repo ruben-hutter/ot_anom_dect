@@ -20,5 +20,5 @@ RUN apt-get update -qq \
  && rm -rf /var/lib/apt/lists/*
 
 # Runs as root on purpose: every lab recipe (`just capture`'s tcpdump needs
-# CAP_NET_RAW; `just hello/run/servers/pollers` and the topology exec lines)
+# CAP_NET_RAW; `just hello/run/pollers` and the topology exec lines)
 # uses the container's default user — these are disposable lab containers.

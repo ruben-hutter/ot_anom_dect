@@ -149,8 +149,6 @@ def main() -> None:
     ap.add_argument("--names", choices=KINDS, help="print node names of a kind")
     ap.add_argument("--masters", action="store_true",
                     help="print name|interval|targets lines (justfile poller loops)")
-    ap.add_argument("--plc-cmds", action="store_true",
-                    help="print name|server.py-cmdline lines (justfile server loops)")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
@@ -161,9 +159,6 @@ def main() -> None:
     for name, m in MASTERS.items():
         if args.masters:
             print(f"{name}|{m['interval']:g}|{','.join(m['targets'])}")
-    for name in PLCS:
-        if args.plc_cmds:
-            print(f"{name}|{server_cmd(name)}")
     if args.out:
         Path(args.out).write_text(emit_yaml())
         print(f"wrote {args.out}")

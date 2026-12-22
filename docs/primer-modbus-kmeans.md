@@ -120,7 +120,7 @@ Real Modbus traffic is boring by design, and boring is learnable:
   inter-arrival regularity. This is the bulk of all traffic.
 - **Writes are rare**: operator setpoint changes, occasional recipes/config. Tens of writes per
   day, vs millions of reads (see the measured numbers in
-  [research-ot-traffic-profiles.md](research-ot-traffic-profiles.md)).
+  [research-modbus-traffic-profiles.md](research-modbus-traffic-profiles.md)).
 - Traffic is a small set of **repeating request/response pairs** — a handful of (unit id, fc,
   address, count) tuples cycling forever.
 

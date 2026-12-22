@@ -8,8 +8,8 @@ k = 1..kmax is picked on the train split by mean silhouette (best k>=2 only
 if silhouette >= 0.5, else k=1). Two training modes: default trains on the
 head of the file (time-sorted, normal traffic first); --train-file trains on
 ALL rows of a normal-only reference and scores every row of --in. poll_gap_*
-NaNs are imputed with the training-split median. Full method and rationale:
-reports/detect-kmeans.md (approach: docs/primer-modbus-kmeans.md §3-4).
+NaNs are imputed with the training-split median. Benchmark comparison and
+method summary: reports/benchmark.md (approach: docs/primer-modbus-kmeans.md §3-4).
 
     python3 lab/detect_kmeans.py --in lab/data/windows.csv --out lab/data/alerts-kmeans.csv
     python3 lab/detect_kmeans.py --in ... --train-file normal-windows.csv --out ...

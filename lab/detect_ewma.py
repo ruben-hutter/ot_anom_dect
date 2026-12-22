@@ -8,7 +8,7 @@ n_except. Features constant in train are charted raw (hard invariants);
 alerts are latched new alarms with a 2-window re-arm dead time; per-window
 comparison uses score > 0 (any chart out of control). Raw series are
 winsorized to ±10 train-sigma so single spikes alarm once and recover.
-Method, parameters, limitations: reports/detect-ewma.md.
+Benchmark comparison and method summary: reports/benchmark.md.
 
     python3 lab/detect_ewma.py --in lab/data/windows.csv --out lab/data/alerts-ewma.csv
     python3 lab/detect_ewma.py --selftest
@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-# Pinned data contract (produced by the anom-data featurizer).
+# Pinned data contract (produced by lab/featurize.py).
 SCHEMA = [
     "window_id", "t_start", "t_end", "n_req", "n_resp", "n_except",
     "n_read_fc", "n_write_fc", "n_other_fc", "n_masters",
@@ -196,104 +196,12 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-# ------------------------------------------------------- synthetic windows
-# Test fixture shared verbatim with detect_iforest.py so both selftests run
-# on identical data. Models the pinned lab baseline (mini-ot-lab): one HMI
-# master, FC4 poll every 2 s (+FC3 every 10th cycle) => ~33 reads/window, rare
-# FC6 operator writes, almost no exceptions; very regular poll heartbeat.
-
-def make_synthetic(seed: int = 42, n_normal: int = 2000, n_drift: int = 100) -> tuple[pd.DataFrame, dict]:
-    rng = np.random.default_rng(seed)
-    n = n_normal
-
-    # "normal" = the pinned lab heartbeat: ~33 reads/window (FC4 every 2 s +
-    # FC3 every 10th cycle), a rare single FC6 operator write, the very
-    # occasional exception / odd function code, one master, tight poll stats.
-    n_read = np.clip(rng.normal(33, 1.2, n).round(), 30, 36).astype(int)
-    n_write = (rng.random(n) < 0.03).astype(int)  # single FC6 write or none
-    n_except = rng.poisson(0.02, n)               # healthy PLC: almost never
-    n_other = rng.poisson(0.02, n)                # lab only ever uses FC3/4/6
-    n_masters = np.ones(n, dtype=int)
-    poll_mean = rng.normal(1.98, 0.04, n)
-    poll_cv = np.clip(rng.normal(0.03, 0.01, n), 0.005, 0.08)
-    n_uniq_wr = n_write.copy()  # operator writes always hit hr[0]
-
-    # drift tail: normal windows except poll_gap_cv ramping 0.05 -> 0.4
-    n_read = np.concatenate([n_read, np.clip(rng.normal(33, 1.2, n_drift).round(), 30, 36).astype(int)])
-    n_write = np.concatenate([n_write, (rng.random(n_drift) < 0.03).astype(int)])
-    n_except = np.concatenate([n_except, rng.poisson(0.02, n_drift)])
-    n_other = np.concatenate([n_other, rng.poisson(0.02, n_drift)])
-    n_masters = np.concatenate([n_masters, np.ones(n_drift, dtype=int)])
-    poll_mean = np.concatenate([poll_mean, rng.normal(1.98, 0.04, n_drift)])
-    poll_cv = np.concatenate([poll_cv, np.linspace(0.05, 0.4, n_drift)])
-    n_uniq_wr = np.concatenate([n_uniq_wr, n_write[n:]])
-    total = n_normal + n_drift
-
-    n_req = n_read + n_write + n_other
-    df = pd.DataFrame({
-        "window_id": np.arange(total, dtype=int),
-        "t_start": np.arange(total, dtype=int) * 60,
-        "t_end": (np.arange(total, dtype=int) + 1) * 60,
-        "n_req": n_req, "n_resp": np.maximum(n_req - n_except, 0), "n_except": n_except,
-        "n_read_fc": n_read, "n_write_fc": n_write, "n_other_fc": n_other,
-        "n_masters": n_masters, "poll_gap_mean_s": poll_mean.round(4),
-        "poll_gap_cv": poll_cv.round(4), "n_unique_write_addr": n_uniq_wr,
-    })
-
-    n_train = int(total * 0.5)
-    # inject 100 point anomalies (5 types x 20) into the SCORED region only,
-    # >=8 windows apart (strided grid with random phase, then random subset)
-    lo, hi = n_train + 50, n_normal - 40
-    grid = np.arange(lo + int(rng.integers(0, 8)), hi, 8)
-    chosen = sorted(rng.choice(grid, size=100, replace=False).tolist())
-    assert len(chosen) == 100 and all(b - a >= 8 for a, b in zip(chosen, chosen[1:]))
-
-    # scenario types round-robin over the sorted grid (with a random phase):
-    # same-type anomalies land ~40 windows apart, like separate attack
-    # episodes — clustered same-type spikes would just re-breach an already
-    # out-of-control chart, which measures the fixture, not the detectors
-    types_base = ["poll-storm", "write-flood", "rogue-master", "off-schedule", "exception-storm"]
-    phase = int(rng.integers(0, 5))
-    types = np.array([types_base[(k + phase) % 5] for k in range(100)])
-    type_by_id = {}
-    for i, t in zip(chosen, types):
-        type_by_id[i] = t
-        if t == "poll-storm":       # 10x faster polling, bursty not metronomic
-            df.loc[i, "poll_gap_mean_s"] = round(df.loc[i, "poll_gap_mean_s"] / 10, 4)
-            df.loc[i, "poll_gap_cv"] = round(float(rng.uniform(0.15, 0.35)), 4)
-            df.loc[i, "n_read_fc"] = int(rng.integers(300, 341))
-        elif t == "write-flood":    # attacker hammering writes, some rejected
-            df.loc[i, "n_write_fc"] = int(rng.integers(20, 31))
-            df.loc[i, "n_unique_write_addr"] = int(rng.integers(2, 6))
-            df.loc[i, "n_except"] = int(rng.integers(3, 9))
-        elif t == "rogue-master":   # second master joins + its own polls
-            df.loc[i, "n_masters"] = 2
-            df.loc[i, "n_read_fc"] = df.loc[i, "n_read_fc"] + int(rng.integers(10, 31))
-            df.loc[i, "poll_gap_mean_s"] = round(df.loc[i, "poll_gap_mean_s"] * 0.85, 4)
-            df.loc[i, "poll_gap_cv"] = round(df.loc[i, "poll_gap_cv"] * 2.5, 4)
-        elif t == "off-schedule":   # jittery poller: gaps drift, polls missed
-            df.loc[i, "poll_gap_cv"] = round(float(rng.uniform(0.5, 0.9)), 4)
-            df.loc[i, "poll_gap_mean_s"] = round(df.loc[i, "poll_gap_mean_s"] * float(rng.uniform(1.15, 1.35)), 4)
-            df.loc[i, "n_read_fc"] = max(df.loc[i, "n_read_fc"] - int(rng.integers(3, 9)), 20)
-        elif t == "exception-storm":  # PLC erroring; HMI retries inflate reads
-            exc = int(rng.integers(15, 41))
-            df.loc[i, "n_except"] = exc
-            df.loc[i, "n_read_fc"] = df.loc[i, "n_read_fc"] + exc // 2
-        df.loc[i, "n_req"] = df.loc[i, "n_read_fc"] + df.loc[i, "n_write_fc"] + df.loc[i, "n_other_fc"]
-        df.loc[i, "n_resp"] = max(df.loc[i, "n_req"] - df.loc[i, "n_except"], 0)
-
-    labels = {
-        "n_train": n_train,
-        "point_ids": chosen,
-        "type_by_id": type_by_id,
-        "drift_ids": list(range(n_normal, total)),
-    }
-    return df, labels
-
-
 # ---------------------------------------------------------------- selftest
 
 def selftest(seed: int = 42) -> int:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from detect_iforest import make_synthetic  # shared fixture, byte-identical
+
     print(f"=== detect_ewma selftest (synthetic windows, seed {seed}) ===")
     df, labels = make_synthetic(seed)
     n_train, drift_ids = labels["n_train"], labels["drift_ids"]

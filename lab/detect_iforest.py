@@ -5,8 +5,8 @@ sklearn IsolationForest on train-split z-scored features (n_estimators=200,
 max_samples = full train split — 256-point subsamples starve the tails);
 score = -score_samples, alert = score > q99 of TRAIN scores (~1% false-alarm
 budget). Sees all 10 numeric schema columns; blind to constant-in-train
-features and to drift — that is detect_ewma.py's job. Method, parameters,
-limitations: reports/detect-iforest.md.
+features and to drift — that is detect_ewma.py's job. Benchmark comparison
+and method summary: reports/benchmark.md.
 
     python3 lab/detect_iforest.py --in lab/data/windows.csv --out lab/data/alerts-iforest.csv
     python3 lab/detect_iforest.py --selftest
@@ -24,7 +24,7 @@ import pandas as pd
 from sklearn.ensemble import IsolationForest
 from sklearn.preprocessing import StandardScaler
 
-# Pinned data contract (produced by the anom-data featurizer).
+# Pinned data contract (produced by lab/featurize.py).
 SCHEMA = [
     "window_id", "t_start", "t_end", "n_req", "n_resp", "n_except",
     "n_read_fc", "n_write_fc", "n_other_fc", "n_masters",
@@ -162,10 +162,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 # ------------------------------------------------------- synthetic windows
-# Test fixture shared verbatim with detect_ewma.py so both selftests run on
-# identical data. Models the pinned lab baseline (mini-ot-lab): one HMI master,
-# FC4 poll every 2 s (+FC3 every 10th cycle) => ~33 reads/window, rare FC6
-# operator writes, almost no exceptions; very regular poll heartbeat.
+# Synthetic windows test fixture shared with detect_ewma.py so both selftests
+# run on identical data (single-HMI heartbeat + 5 point attacks + drift ramp).
 
 def make_synthetic(seed: int = 42, n_normal: int = 2000, n_drift: int = 100) -> tuple[pd.DataFrame, dict]:
     rng = np.random.default_rng(seed)

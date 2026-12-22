@@ -3,14 +3,11 @@
 *Purpose: answer "what does realistic Modbus/TCP traffic look like — frame anatomy, function codes,
 measured characteristics from real deployments — so the lab can simulate Modbus that a k-means
 anomaly-detection baseline can honestly learn from, and which Modbus fields are featurizable?"
-Replaces the Modbus-relevant parts of [research-ot-traffic-profiles.md](research-ot-traffic-profiles.md):
-that doc's D-Bus assumption was wrong (the OT protocol of interest is Modbus/TCP, not D-Bus); its
-OT-context sections stay valid and are adapted in §1. k-means mechanics and windowing:
-[primer-dbus-kmeans.md](primer-dbus-kmeans.md) (§3–4; the pipeline is protocol-agnostic). Method:
-primary sources first (modbus.org specs, peer-reviewed measurement studies); every claim carries a
-citation `[n]` into [Sources](#sources), with spec section where possible. The official Modbus spec
-PDFs (Application Protocol V1.1b3, TCP Messaging Guide V1.0b) are vendored in-repo under `docs/specs/`
-as ground truth. Bot-blocked canonical URLs
+k-means mechanics and windowing: [primer-modbus-kmeans.md](primer-modbus-kmeans.md) (§3–4; the
+pipeline is protocol-agnostic). Method: primary sources first (modbus.org specs, peer-reviewed
+measurement studies); every claim carries a citation `[n]` into [Sources](#sources), with spec
+section where possible. The official Modbus spec PDFs (Application Protocol V1.1b3, TCP Messaging
+Guide V1.0b) are vendored in-repo under `docs/specs/` as ground truth. Bot-blocked canonical URLs
 are paired with Wayback mirrors. Secondary sources are marked **(secondary)**.*
 
 ---
