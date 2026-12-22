@@ -57,7 +57,7 @@ sp tenths='250' plc='plc-01' op='op-1':
 # ---- offline data pipeline (host-side scripts, no lab needed) ----
 
 # simulate `hours` of lab-like traffic into data/sim-<scenario>.jsonl
-# scenarios: normal poll-storm write-flood off-schedule rogue-master exception-storm
+# scenarios: normal poll-storm write-flood off-schedule rogue-master exception-storm timing-drift
 simulate hours='1' scenario='normal':
     python3 simulate.py --hours {{hours}} --scenario {{scenario}} --out data/sim-{{scenario}}.jsonl
     @echo "-> data/sim-{{scenario}}.jsonl  (featurize: just featurize data/sim-{{scenario}}.jsonl)"
@@ -72,12 +72,12 @@ featurize-pcap pcap out='data/windows.csv':
     python3 featurize.py --pcap {{pcap}} --out {{out}}
     @echo "-> {{out}}"
 
-# generate all 6 scenarios + per-scenario windows.csv + feature comparison table
+# generate all 7 scenarios + per-scenario windows.csv + feature comparison table
 sim-all hours='0.5':
     #!/bin/sh
     set -e
     mkdir -p data
-    for s in normal poll-storm write-flood off-schedule rogue-master exception-storm; do
+    for s in normal poll-storm write-flood off-schedule rogue-master exception-storm timing-drift; do
         python3 simulate.py --hours {{hours}} --scenario "$s" --out "data/sim-$s.jsonl"
         python3 featurize.py --events "data/sim-$s.jsonl" --out "data/sim-$s-windows.csv" 2>/dev/null
     done
@@ -144,10 +144,10 @@ check:
     python3 detect_ewma.py --selftest
     python3 benchmark.py --selftest
 
-# score one labeled timeline with k-means, iforest and EWMA -> dashboard + plots
-benchmark hours-normal='3' hours-scenario='1' seed='42':
-    python3 benchmark.py --hours-normal {{hours-normal}} --hours-scenario {{hours-scenario}} --seed {{seed}}
-    python3 ../reports/make_benchmark_plots.py
+# score one continuous labeled timeline with k-means, iforest, and EWMA -> single report + plots
+benchmark hours-train='12' hours-normal-eval='4' recovery-min='60' seed='42':
+    python3 benchmark.py --hours-train {{hours-train}} --hours-normal-eval {{hours-normal-eval}} --recovery-min {{recovery-min}} --seed {{seed}}
+    python3 report.py
 
 # regenerate clab-ot-anom.clab.yml from gen_topology.py (fleet definition)
 topology:

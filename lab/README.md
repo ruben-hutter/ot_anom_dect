@@ -76,8 +76,8 @@ image — `just up` rebuilds it when missing).
 | `just simulate [hours=1] [scenario=normal]` | **offline**: simulate traffic → `data/sim-<scenario>.jsonl` (no lab needed) |
 | `just featurize <events…> [out]` | **offline**: events.jsonl → `windows.csv` |
 | `just featurize-pcap <pcap…> [out]` | pcap(s) → `windows.csv` (tshark runs on the host; glob ok) |
-| `just sim-all [hours=0.5]` | **offline**: all 6 scenarios + per-scenario `windows.csv` + feature comparison table |
-| `just benchmark [hours-normal=3] [hours-scenario=1] [seed=42]` | **offline**: score one labeled timeline with all three detectors → per-minute alert map + diagnostic plots |
+| `just sim-all [hours=0.5]` | **offline**: all 7 scenarios + per-scenario `windows.csv` + feature comparison table |
+| `just benchmark [hours-train=12] [hours-normal-eval=4] [recovery-min=60] [seed=42]` | **offline**: continuous 24 h timeline scored by all three detectors → single report `reports/benchmark.md` + 2 figures |
 
 ## Traffic profile = "normal" baseline
 
@@ -116,8 +116,8 @@ validate on real captures.
 ## Offline data pipeline: simulator, scenarios, featurizer
 
 `simulate.py` and `featurize.py` run on the host (no lab, no docker).
-They produce/consume the **pinned data contract** the anomaly detectors in
-the sibling worktrees are built against:
+They produce/consume the **pinned data contract** shared by all three
+detectors (`detect_kmeans.py`, `detect_iforest.py`, `detect_ewma.py`):
 
 **`events.jsonl`** — one Modbus request/response pair per line (ts = request
 time, src = master; `values` from the response, `null` if absent/exception):
@@ -158,30 +158,19 @@ magnitudes land in the fleet-capture ballpark (≈436 requests/window, 4
 masters, burst-pooled `poll_gap_mean_s` ≈ 0.46 with cv ≈ 3.8 — see the
 table above), so `just sim-all` closes the old simulator-vs-fleet gap.
 
-`--scenario` emits labeled traffic targeting one window feature each
-(featurize + compare: `just sim-all`):
+`--scenario` emits labeled traffic targeting realistic OT incident patterns
+(featurize + compare: `just sim-all`), while `generate_timeline()` runs
+multiple episodes continuously without poller phase resets across boundaries:
 
-| Scenario | Traffic | Target feature |
+| Scenario | Traffic | Primary signal |
 |---|---|---|
-| `normal` | fleet scan-loop baseline (above) | — |
-| `poll-storm` | one poller's period ÷ 10 (hmi-1: 2 s → 0.2 s) | `n_req` ↑ |
-| `write-flood` | operator FC6 write every ~2 s | `n_write_fc` ↑ |
-| `off-schedule` | one poller's request gaps uniform 0.2–6 s (historian-1) | `poll_gap_cv` ↓ (pooling artifact, see note below) |
-| `rogue-master` | extra 5th src IP looping on one PLC at 1 s | `n_masters` ↑ |
-| `exception-storm` | ~1/3 of requests excepted | `n_except` ↑ |
-
-Scenario notes:
-
-- **off-schedule** makes the historian's request gaps uniform 0.2–6 s — wild
-  compared to its 30 s sweep, yet the *pooled* `poll_gap_cv` drops (≈ ×0.6):
-  normal's pooled cv is dominated by the historian's two ~30 s sweep gaps per
-  window, and once the historian polls often-but-irregularly those extremes
-  leave the pool. The per-master view shows the true irregularity (its own
-  gap cv ≈ 0.47), and the detector flags every window on the joint distance.
-- **rogue-master** deliberately polls a single PLC, so `n_req` barely moves
-  and the new 5th source IP is the dominant signal.
-- **write-flood** writes come from the op console IP, so `n_masters` lifts to
-  5 alongside the `n_write_fc` spike.
+| `normal` | fleet scan-loop baseline + mild jitter (±80 ms, 1% hiccups) + rare transient exceptions (~0.2/min) + rare FC6 writes (~1/10 min) | — |
+| `poll-storm` | `hmi-1` scan rate ×1.6 (2.0 s → 1.25 s, +21% fleet load) | `n_req` ↑, `poll_gap_mean_s` ↓ |
+| `write-flood` | unauthorized FC6 setpoint writes (~3/min) across addresses 0–2 | `n_write_fc` ↑, `n_unique_write_addr` ↑ |
+| `off-schedule` | `historian-1` drops its 30 s sweep for irregular 1–5 s polling (same request budget) | `poll_gap_cv` ↓ (30 s sweep leaves pool) |
+| `rogue-master` | stealthy 5th client polling `plc-01` every 10 s (~6 req/min, no writes) | persistent `n_masters = 5` without writes |
+| `exception-storm` | address/FC recon probes (~4.3/min: invalid register reads + FC8/FC43) | `n_except` ↑, `n_other_fc` ↑ |
+| `timing-drift` | gradual zero-mean HMI jitter ramp (0 → ±1.2 s) + creeping exceptions (mean rate unchanged) | slow drift in `poll_gap_cv` & `n_except` |
 
 ### `featurize.py` — events/pcap → windows.csv
 
@@ -200,32 +189,22 @@ Both scripts self-test: `python3 lab/simulate.py --selftest`,
 hand-crafted capture — run inside the dev shell); `just check` runs all of
 them plus the generator's, the detectors' and the benchmark's.
 
-### `benchmark.py` — three-way detector comparison
+### `benchmark.py` & `report.py` — three-way detector comparison
 
-`just benchmark` runs the comparison the per-detector reports cannot give:
-it simulates all six scenarios **back-to-back on one clock** (same `--seed`,
-deterministic), featurizes the whole timeline once, derives a ground-truth
-label per window (the majority scenario of its events), and scores the
-result with all three detectors under the identical chronological split —
-train on the first half of the normal block, score a held-out normal tail
-(for false-alarm measurement) plus every anomaly window. Each detector keeps
-its documented threshold convention; a normalized q99-of-train-score point
-makes thresholds directly comparable.
+`just benchmark` runs one continuous **24.25-hour** fleet timeline
+(`generate_timeline`, deterministic per `--seed`): 12 h normal training,
+4 h clean held-out normal, and all six anomaly episodes (5–60 min each)
+separated by 60-minute normal recovery gaps so stateful detectors (EWMA)
+reset cleanly between incidents. All three detector CLIs score the identical
+`windows.csv` and split.
 
-The main output is **`reports/benchmark-overview.png`**, a human-readable
-alert map: one tile per 60-second window, one row per detector, with red
-flagged windows and plain-English descriptions of what made each scenario
-strange. Held-out normal false alarms are summarized above the incidents.
-`reports/plots/benchmark-{features,scores,detection-rates}.png` provide
-supporting diagnostics; `lab/data/bench/benchmark.json` contains the detailed
-machine-readable rates, latency, precision and F1 (gitignored). All outputs
-are deterministic for the same seed and parameters; `benchmark.py --selftest`
-exercises a mini end-to-end run in a temp dir.
+Metrics (ROC-AUC, PR-AUC, F1, clean vs recovery normal FPR, per-scenario
+recall and first-alert latency) go to `lab/data/bench/benchmark.json`
+(gitignored), and `report.py` renders the entire `reports/` directory:
 
-Fleet-timeline results (seed 42: 3 h normal + 5 × 1 h scenarios → 479
-windows, 90 train / 389 scored): k-means and EWMA's out-of-control view flag
-100% of every episode, with 3.4% (k-means, 3/89) and 0% false alarms on the
-held-out normal tail. Isolation Forest's q99-of-train threshold saturates
-near the training maximum on this bursty fleet normal — 10/300 anomaly
-windows flagged — so there it works as a ranking signal, not a threshold
-alarm.
+- `reports/benchmark.md` — single self-contained report with comparison
+  tables and detector trade-offs
+- `reports/benchmark-overview.png` — episode-by-episode minute tile map
+  with per-episode ROC-AUC
+- `reports/benchmark-scores.png` — scored-timeline diagnostic showing
+  detector scores, thresholds, and recovery tails
