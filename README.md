@@ -7,6 +7,11 @@ Full results: [`reports/benchmark.md`](reports/benchmark.md).
 
 ## Start in 3 commands
 
+**Host prerequisites:** a Docker daemon with your user in the `docker` group,
+and root for containerlab — the dev shell ships `clab` and falls back to the
+flake's binary, so as root it works out of the box; otherwise make a one-time
+setuid copy per machine (the shell prints the exact command on entry).
+
 ```sh
 direnv allow           # activate the nix dev shell (once, at this root)
 cd lab && just up      # 19 containers: 16 OT devices + VLAN ot-switch + nftables ot-fw + passive Zeek sensor
@@ -56,7 +61,7 @@ Details: [`lab/README.md`](lab/README.md).
 | `lab/report.py` | renders the single report [`reports/benchmark.md`](reports/benchmark.md) and its two figures from `lab/data/bench/` |
 | `reports/` | single benchmark report (`benchmark.md`) + its two figures (`benchmark-overview.png`, `benchmark-scores.png`) |
 | `docs/primer-modbus-kmeans.md` | Modbus TCP + k-means onboarding for this project |
-| `flake.nix` + `flake.lock` + `.envrc` | reproducible dev shell (nix + direnv) |
+| `flake.nix` + `flake.lock` + `.envrc` | reproducible dev shell (nix + direnv): python312 stack, just, tshark, `clab` (containerlab) |
 
 ## Benchmark Results
 
