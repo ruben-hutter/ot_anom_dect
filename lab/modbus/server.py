@@ -7,7 +7,9 @@ heated loop with hysteresis thermostat and writes ir[] directly on the data
 block (bypassing LoggingSlaveContext) so the server log stays
 wire-traffic-only. Every process parameter is a CLI flag so gen_topology.py
 can give each PLC its own dynamics; bare `python3 server.py` matches the
-original 1-PLC lab.
+original 1-PLC lab. In the fleet the generator passes `--bind <OT IP>` so the
+slave listens on the node's OT data-plane address only: the mgmt network
+never carries Modbus, so the SPAN sensor sees every request.
 """
 import logging
 
@@ -147,6 +149,9 @@ def parse_args():
                     help="simulation tick seconds (default 1.0)")
     ap.add_argument("--registers", type=int, default=REGISTERS,
                     help="registers per data space (default 1000)")
+    ap.add_argument("--bind", default="0.0.0.0",
+                    help="local address to listen on (default 0.0.0.0; the lab "
+                         "binds each PLC to its OT data-plane IP)")
     return ap.parse_args()
 
 
@@ -154,7 +159,7 @@ def main() -> None:
     global NAME
     a = parse_args()
     NAME = a.name
-    out(f"Modbus TCP slave up on 0.0.0.0:502 (unit id 1), {a.registers} registers/space")
+    out(f"Modbus TCP slave up on {a.bind}:502 (unit id 1), {a.registers} registers/space")
     context, ir_block, hr_block = build_context(
         registers=a.registers, ambient=a.ambient, sp_default=a.sp)
     out(
@@ -173,7 +178,7 @@ def main() -> None:
         f"sim: process simulation running ({1 / a.tick:.1f} Hz tick, "
         f"ambient {a.ambient / 10:.1f} C, hysteresis ±{a.hysteresis / 10:.1f} C)"
     )
-    StartTcpServer(context=context, address=("0.0.0.0", 502))
+    StartTcpServer(context=context, address=(a.bind, 502))
 
 
 if __name__ == "__main__":

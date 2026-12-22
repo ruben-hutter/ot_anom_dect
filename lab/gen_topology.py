@@ -3,11 +3,13 @@
 
 Emits clab-ot-anom.clab.yml (deployed by containerlab and the VS Code
 Containerlab extension) and prints the node facts the justfile loops over —
-no node name or per-PLC profile is hardcoded twice. 17 containers: 10 PLCs with
+no node name or per-PLC profile is hardcoded twice. 18 containers: 10 PLCs with
 individual heated-loop process profiles, 4 pollers (hmi-1/hmi-2 2 s / 3 s
 over half the fleet each, scada-1 5 s over all PLCs, historian-1 30 s
 FC4-only), 2 op consoles — all wired to an `ot-switch` (a linux bridge +
 tc-mirred port mirror) — plus a passive Zeek `sensor` watching the mirror.
+The OT plane carries Modbus only (each PLC binds to its OT address) and no
+node routes between the OT plane and the mgmt network.
 Pollers start on demand; PLC sims auto-start via the topology's exec lines
 at deploy; the sensor's Zeek starts via its image CMD.
 """
@@ -62,10 +64,16 @@ OT_MASTER_IP = f"{OT_SUBNET}.{{11 + i}}"  # per-poller static ip (i = master ind
 OT_SWITCH = "ot-switch"
 SENSOR = "sensor"
 OT_MASK = 24
+# Per network namespace: the dual-homed OT nodes and the switch never route
+# between the mgmt network and the OT plane (bridging needs no forwarding).
+NO_FORWARD = "echo 0 > /proc/sys/net/ipv4/ip_forward"
 
+# "all" = every fleet node (OT devices + sensor); "containers" additionally
+# counts the ot-switch, i.e. everything `clab dep` starts (the `just up` count).
 KINDS = {"plc": list(PLCS), "master": list(MASTERS), "op": OPS,
          "sensor": [SENSOR],
-         "all": list(PLCS) + list(MASTERS) + OPS + [SENSOR]}
+         "all": list(PLCS) + list(MASTERS) + OPS + [SENSOR],
+         "containers": list(PLCS) + list(MASTERS) + OPS + [SENSOR, OT_SWITCH]}
 
 
 def ot_ip(node: str) -> str:
@@ -79,12 +87,21 @@ def ot_ip(node: str) -> str:
     raise KeyError(node)
 
 
+def ot_node_cmd(name: str) -> str:
+    """Exec-line prefix shared by every OT device (PLC/poller/op): bring up
+    eth1 on the OT data plane and switch off IPv4 forwarding, so the
+    dual-homed node cannot route between the mgmt network and the OT plane."""
+    return f"ip addr add {ot_ip(name)}/{OT_MASK} dev eth1 && {NO_FORWARD}"
+
+
 def server_cmd(name: str) -> str:
-    """Full server.py command line for one PLC (the YAML exec line runs it)."""
+    """Full server.py command line for one PLC (the YAML exec line runs it).
+    The slave binds to the PLC's OT address only: Modbus never leaves the OT
+    plane, so the mgmt network cannot reach a PLC behind the SPAN's back."""
     p = PLCS[name]
     return (
-        f"ip addr add {ot_ip(name)}/{OT_MASK} dev eth1 && "
-        f"python3 /opt/modbus/server.py --name {name}"
+        f"{ot_node_cmd(name)} && "
+        f"python3 /opt/modbus/server.py --name {name} --bind {ot_ip(name)}"
         f" --ambient {p['ambient']} --sp {p['sp']}"
         f" --heat-gain {p['heat_gain']:g} --loss {p['loss']:g}"
         f" --hysteresis {p['hysteresis']} --noise {p['noise']}"
@@ -103,6 +120,9 @@ def switch_setup_cmd() -> str:
     directions of every conversation. (A mirror on br0's egress does NOT work:
     forwarded frames never traverse the bridge device's own egress qdisc.)
 
+    The switch never routes either (ip_forward off): mgmt and the OT plane
+    stay separate L3 domains on it, like a real OT access switch.
+
     NOTE: no ": " may appear in this string — containerlab parses the exec
     line as a plain YAML scalar.
     """
@@ -114,6 +134,7 @@ def switch_setup_cmd() -> str:
         f"for p in {ot_ports}; do tc qdisc add dev $p clsact && "
         "tc filter add dev $p ingress pref 1 matchall "
         "action mirred egress mirror dev eth18; done && "
+        f"{NO_FORWARD} && "
         "echo ot-switch-bridge-up-SPAN-to-sensor-active"
     )
 
@@ -125,6 +146,8 @@ def emit_yaml() -> str:
         "# historian) + 2 operator consoles = 16 OT devices, all dual-homed: eth0",
         "# mgmt (SSH/just) + eth1 OT data plane through ot-switch. ot-switch SPANs",
         "# every OT port's ingress to the passive Zeek sensor (no sensor OT IP).",
+        "# PLCs serve Modbus on their OT address only and nothing forwards between",
+        "# mgmt and the OT plane, so the SPAN sees every Modbus byte.",
         "# Deploying also starts every PLC sim (exec lines); the sensor's Zeek runs",
         "# from its image CMD. Pollers start via `just run`.",
         "name: ot-anom",
@@ -162,7 +185,7 @@ def emit_yaml() -> str:
             "      binds:",
             *[f"        - {b}" for b in BINDS],
             "      exec:",
-            f'        - sh -c "ip addr add {ot_ip(name)}/{OT_MASK} dev eth1"',
+            f'        - sh -c "{ot_node_cmd(name)}"',
         ]
     for name in OPS:
         lines += [
@@ -173,7 +196,7 @@ def emit_yaml() -> str:
             "      binds:",
             *[f"        - {b}" for b in BINDS],
             "      exec:",
-            f'        - sh -c "ip addr add {ot_ip(name)}/{OT_MASK} dev eth1"',
+            f'        - sh -c "{ot_node_cmd(name)}"',
         ]
     # OT data-plane switch: bridge + static mirror towards the sensor port.
     # The topology exec configures the bridge and mirrors at deploy.
@@ -189,13 +212,15 @@ def emit_yaml() -> str:
     ]
     lines += [
         "    # passive Zeek sensor: icsnpp-modbus dissection of the SPAN'd OT",
-        "    # traffic; no IP on the OT plane (eth1 stays addressless). Logs to",
-        "    # /var/log/zeek (host bind: data/sensor-logs).",
+        "    # traffic; no IP on the OT plane (eth1 stays addressless) and no",
+        "    # forwarding either. Logs to /var/log/zeek (host bind: data/sensor-logs).",
         f"    {SENSOR}:",
         "      kind: linux",
         f"      image: {SENSOR_IMAGE}",
         "      binds:",
         "        - ./data/sensor-logs:/var/log/zeek",
+        "      exec:",
+        f'        - sh -c "{NO_FORWARD}"',
     ]
     lines += ["  links:"]
     # every OT device: eth1 into the switch
@@ -243,8 +268,22 @@ def selftest() -> int:
     check(f"{SENSOR}:eth1" in yaml, "sensor hangs off the OT switch (eth1)")
     check(ot_ip("plc-01").startswith(OT_SUBNET) and ot_ip("plc-01").endswith("101"),
           "OT IPs match simulate.py's numbering")
+    # mgmt stays management-only: Modbus is served on the OT address and no
+    # dual-homed node (nor the switch) routes between its two interfaces
+    check(all(f"--bind {ot_ip(p)}" in server_cmd(p) for p in PLCS),
+          "every PLC serves Modbus on its OT data-plane IP only")
+    check("0.0.0.0" not in yaml, "no exec line listens on all interfaces")
+    ot_execs = [server_cmd(p) for p in PLCS] + [ot_node_cmd(n) for n in list(MASTERS) + OPS]
+    check(all(NO_FORWARD in c for c in ot_execs),
+          f"ip_forward off in every OT device exec line ({len(ot_execs)})")
+    check(yaml.count(NO_FORWARD) == len(KINDS["containers"]),
+          f"ip_forward off in all {len(KINDS['containers'])} containers (OT devices, switch, sensor)")
+    check(len(KINDS["containers"]) == total + 1 and OT_SWITCH in KINDS["containers"]
+          and OT_SWITCH not in KINDS["all"],
+          f"{len(KINDS['containers'])} containers = {total} nodes + {OT_SWITCH}")
     print(f"fleet: {len(PLCS)} PLCs + {len(MASTERS)} pollers + {len(OPS)} op consoles "
-          f"+ 1 sensor = {total} nodes (OT plane {OT_SUBNET}.0/24)")
+          f"+ 1 sensor = {total} nodes (OT plane {OT_SUBNET}.0/24); "
+          f"{len(KINDS['containers'])} containers incl. {OT_SWITCH}")
     return 0 if ok else 1
 
 

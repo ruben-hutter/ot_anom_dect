@@ -6,7 +6,9 @@ HMIs, a site SCADA, a historian) and 2 operator consoles, wired through an
 **OT data-plane switch with a SPAN port** and watched by a **passive Zeek
 sensor**. Every node is dual-homed: `eth0` on the pinned `172.27.100.0/24`
 mgmt network (docker exec / `just`), `eth1` on the OT data plane
-`172.31.100.0/24` where the Modbus traffic lives:
+`172.31.100.0/24` where the Modbus traffic lives. PLCs serve Modbus on their
+OT address only and no node forwards between its two interfaces, so `eth0`
+carries management traffic alone and the SPAN sees every Modbus byte:
 
 ```
    operator (you)                        HMI/SCADA/historian (4 pollers)
@@ -48,7 +50,7 @@ own PATH and checks the binary's setuid bit itself (the dev shell's
 
 | Nodes | What they run |
 |---|---|
-| `plc-01`…`plc-10` | `modbus/server.py`: pymodbus Modbus/TCP slave (unit id 1) + a heated-loop process simulation with hysteresis thermostat. Each PLC gets its own profile (flags set by the generator's `exec` lines, which also auto-start the sims at deploy). |
+| `plc-01`…`plc-10` | `modbus/server.py`: pymodbus Modbus/TCP slave (unit id 1, bound to the node's OT address — never reachable on mgmt) + a heated-loop process simulation with hysteresis thermostat. Each PLC gets its own profile (flags set by the generator's `exec` lines, which also auto-start the sims at deploy). |
 | `hmi-1`, `hmi-2` | line HMIs (`modbus/master.py`): fixed-period scan loops, 2 s / 3 s, one fleet half each. |
 | `scada-1` | site SCADA (`modbus/master.py`): slower 5 s scan over **all** PLCs, checks setpoints more often. |
 | `historian-1` | logging poller (`modbus/master.py`): slowest sweep (30 s), FC4 only — never reads setpoints. |
@@ -93,7 +95,7 @@ image — `just up` rebuilds it when missing). `just up` also builds
 
 | Recipe | What it does |
 |---|---|
-| `just up` | deploy all 17 containers (16 OT devices + `ot-switch` + `sensor`; builds both images when missing) and auto-start the PLC sims + Zeek (topology `exec` lines / image CMD) |
+| `just up` | deploy all 18 containers (16 OT devices + `ot-switch` + `sensor`; builds both images when missing) and auto-start the PLC sims + Zeek (topology `exec` lines / image CMD) |
 | `just hello` | smoke test **every PLC**: operator FC6 setpoint write + FC4/FC3 read-back via `op-1` |
 | `just run [secs=30]` | start all 4 pollers for `secs`, then show excerpts across the fleet |
 | `just sp [tenths=250] [plc=plc-01] [op=op-1]` | operator writes the setpoint, e.g. `just sp 300 plc-07 op-2` |
@@ -161,7 +163,7 @@ the live sensor daemon (`sensor/detector.py`):
 time, src = master; `values` from the response, `null` if absent/exception):
 
 ```json
-{"ts": 1765000000.5, "src": "172.27.100.11", "dst": "172.27.100.101", "unit_id": 1,
+{"ts": 1765000000.5, "src": "172.31.100.11", "dst": "172.31.100.101", "unit_id": 1,
  "fc": 4, "addr": 0, "count": 2, "values": [213, 1], "exception": false}
 ```
 

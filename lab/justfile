@@ -10,7 +10,7 @@ image := 'ot-anom-node:latest'
 sensor_image := 'ot-anom-sensor:latest'
 plcs := `python3 gen_topology.py --names plc`
 masters := `python3 gen_topology.py --names master`
-n_nodes := `python3 gen_topology.py --names all | wc -w`
+n_containers := `python3 gen_topology.py --names containers | wc -w`   # 16 OT devices + ot-switch + sensor
 sensor := 'clab-ot-anom-sensor'
 sensor_log := 'data/sensor-logs/modbus_detailed.log'
 
@@ -18,7 +18,7 @@ sensor_log := 'data/sensor-logs/modbus_detailed.log'
 default:
     @just --list
 
-# deploy the lab: {{n_nodes}} containers = 16 OT devices + ot-switch (SPAN) + the
+# deploy the lab: {{n_containers}} containers = 16 OT devices + ot-switch (SPAN) + the
 # passive Zeek sensor. Builds both images when missing; PLC sims auto-start via
 # topology exec; the sensor's Zeek starts from its image CMD.
 up:
@@ -26,7 +26,7 @@ up:
     docker image inspect {{sensor_image}} >/dev/null 2>&1 || just sensor-build
     mkdir -p data/sensor-logs data/tier2-inbox
     clab dep -t {{tpl}}
-    @echo "lab is up: {{n_nodes}} containers (16 OT devices + ot-switch + sensor), PLC sims running."
+    @echo "lab is up: {{n_containers}} containers (16 OT devices + ot-switch + sensor), PLC sims running."
     @echo "try: just hello | just run | just sp | just capture | just detect | just sensor-status"
 
 # smoke test every PLC: operator setpoint write (FC6) + read-back (FC4/FC3)

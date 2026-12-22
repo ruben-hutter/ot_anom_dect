@@ -9,7 +9,7 @@ Full results: [`reports/benchmark.md`](reports/benchmark.md).
 
 ```sh
 direnv allow           # activate the nix dev shell (once, at this root)
-cd lab && just up      # 17 containers: 10 PLCs + 4 pollers + 2 op consoles + ot-switch (SPAN) + passive Zeek sensor
+cd lab && just up      # 18 containers: 10 PLCs + 4 pollers + 2 op consoles + ot-switch (SPAN) + passive Zeek sensor
 just run               # all 4 pollers scan the PLC fleet: watch process values move
 just detect &          # live Tier-1 detector tails the sensor's Zeek log (10 min live warmup)
 just inject-flood 120  # unauthorized FC6 writes -> incident bundle in lab/data/tier2-inbox/
