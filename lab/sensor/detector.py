@@ -334,6 +334,7 @@ class Detector:
                  baseline: Path | None = None, warmup: int = 15, cooldown: int = 10,
                  quiet: bool = False):
         self.log, self.inbox, self.buffer, self.state = log, inbox, buffer, state
+        self.baseline = baseline
         for d in (inbox, buffer, state):
             d.mkdir(parents=True, exist_ok=True)
         # one daemon per state dir: a second instance would race on the offset
@@ -360,6 +361,8 @@ class Detector:
         self.last_minute: int | None = None           # last scored window
         self.suppress_until: int | None = None        # cooldown (minute idx)
         self.incidents = 0
+        self._resume_state = (state / "state.json").exists() or (state / "windows.csv").exists()
+        self._ignore_before: int | None = None       # fresh live start: buffer, don't score backlog
         self._restore_state()
 
     # -- persistence -------------------------------------------------------
@@ -385,12 +388,22 @@ class Detector:
                 self.suppress_until = s.get("suppress_until")
             except Exception:
                 pass
-        # history feeds the live warmup so a restart does not re-learn from zero
+        # EWMA is stateful: seed its chart from the baseline's training windows
+        # as well as this daemon's persisted windows. Without the baseline tail,
+        # a fresh pre-trained daemon restarts the recursion from its first new
+        # window and can false-alarm even when that window is perfectly normal.
+        if self.baseline is not None:
+            baseline_windows = self.baseline / "windows.csv"
+            if baseline_windows.exists():
+                for r in pd.read_csv(baseline_windows).to_dict("records"):
+                    self.ew.hist.append({f: r.get(f) for f in self.ew.features})
+        # History feeds live warmup so a restart does not re-learn from zero.
         for r in self.history[-HISTORY_ROWS:]:
             if self.km.model is None:
                 self.km.observe({k: r.get(k) for k in detect_kmeans.DEFAULT_FEATURES})
-            if self.ew.limits is None:
-                self.ew.hist.append({f: r.get(f) for f in self.ew.features})
+            self.ew.hist.append({f: r.get(f) for f in self.ew.features})
+        if len(self.ew.hist) > HISTORY_ROWS:
+            self.ew.hist = self.ew.hist[-HISTORY_ROWS:]
         if self.ew.limits is None and len(self.ew.hist) >= max(self.ew.warmup, detect_kmeans.MIN_TRAIN):
             self.ew._fit()
 
@@ -446,6 +459,9 @@ class Detector:
         last_complete = int(watermark // WINDOW_S) - 1
         pending = sorted(m for m in self.events if m <= last_complete and m not in self.scored)
         for m in pending:
+            if self._ignore_before is not None and m < self._ignore_before:
+                self.scored.add(m)  # pre-start/open-at-start minute: evidence only
+                continue
             evs = self.events[m]
             row = featurize.window_row(m, m * WINDOW_S, (m + 1) * WINDOW_S, evs)
             self.score(m, row)
@@ -533,6 +549,14 @@ class Detector:
             print(f"detector: tailing {self.log} (kmeans={self.km.mode}, ewma={self.ew.mode}, "
                   f"warmup={self.km.warmup} min, cooldown={self.cooldown} min) -> {self.inbox}",
                   flush=True)
+        if not self._resume_state:
+            # A live daemon must not replay yesterday/training traffic as new
+            # incidents. Keep those raw records for 5-minute evidence bundles,
+            # but start scoring after the minute that was open at startup.
+            self._ignore_before = int(time.time() // WINDOW_S) + 1
+            if not self.quiet:
+                print("detector: fresh live start; pre-start minutes seed the buffer only", flush=True)
+        self._resume_state = True
         while True:
             self.ingest(self.tail.read())
             self.complete_until(time.time())
@@ -611,14 +635,15 @@ def selftest() -> None:
                      "impute_medians": meta["impute_medians"], "k": meta["k"]},
                     base / "kmeans.joblib")
         # ewma limits through the real detect_ewma CLI (needs >= 20 rows: pad
-        # with a second normal draw)
+        # with a second normal draw, then fit all rows as train-baseline does)
         more = simulate.generate_events(random.Random(11), 12 / 60, "normal", t0)
         wins2 = featurize.build_windows([featurize.flag_pairs(e) for e in more], WINDOW_S)
-        wcsv2 = tmp / "normal2-windows.csv"
+        wcsv2 = base / "windows.csv"  # also seeds the live pre-trained EWMA state
         featurize.write_csv(wins + wins2, str(wcsv2))
         with contextlib.redirect_stdout(io.StringIO()):
             rc = detect_ewma.main(["--in", str(wcsv2), "--out", str(tmp / "a.csv"),
-                                   "--model-out", str(base / "ewma.json")])
+                                   "--model-out", str(base / "ewma.json"),
+                                   "--train-fraction", "1.0"])
         assert rc == 0
         assert (base / "ewma.json").exists() and (base / "kmeans.joblib").exists()
 
@@ -639,6 +664,32 @@ def selftest() -> None:
             assert sum(1 for x in gz if x.strip()) <= len(flood_lines)
         print(f"[PASS] baseline replay: {inc2} incident(s), first at flood minute "
               f"+{a2['window']['window_id'] - int(t0 // 60) - 12} (flood starts at +12), modes=baseline")
+
+        # -- fresh live start: backlog seeds evidence but is not replayed as
+        # alerts; newly arriving flood traffic still escalates immediately.
+        from unittest.mock import patch
+        live_log = tmp / "live-history.log"
+        live_log.write_text("\n".join(events_to_zeek_log(normal, random.Random(12))) + "\n")
+        det3 = Detector(live_log, tmp / "inbox3", tmp / "buf3", tmp / "st3",
+                        baseline=base, cooldown=3, quiet=True)
+        with patch.object(time, "time", return_value=t0 + 12 * 60 + 2):
+            det3.run(0, once=True)
+        assert det3.incidents == 0 and not det3.history, "live startup replayed its backlog"
+        assert list((tmp / "buf3").glob("modbus_detailed-*.jsonl")), "backlog evidence missing"
+        quiet_normal = simulate.generate_events(random.Random(13), 2 / 60, "normal", t0 + 12 * 60)
+        with live_log.open("a") as fh:
+            fh.write("\n".join(events_to_zeek_log(quiet_normal, random.Random(14))) + "\n")
+        with patch.object(time, "time", return_value=t0 + 14 * 60 + 2):
+            det3.run(0, once=True)
+        assert det3.incidents == 0 and det3.history, "pre-trained EWMA false-alarmed on normal continuation"
+        live_flood = simulate.generate_events(random.Random(15), 3 / 60, "write-flood", t0 + 14 * 60)
+        with live_log.open("a") as fh:
+            fh.write("\n".join(events_to_zeek_log(live_flood, random.Random(16))) + "\n")
+        with patch.object(time, "time", return_value=t0 + 18 * 60):
+            det3.run(0, once=True)
+        assert det3.incidents >= 1, "fresh live baseline daemon missed new flood traffic"
+        print("[PASS] fresh live pre-trained start: quiet backlog + normal continuation, "
+              "evidence retained, new flood escalated")
 
         # -- TSV sensor log (Zeek's default writer) parses identically
         tsv = ["#separator \\x09", "#set_separator \t,", "#empty_field \t(empty)", "#unset_field \t-",

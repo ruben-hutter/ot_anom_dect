@@ -1,6 +1,5 @@
 # ot-anom lab node image: debian + pymodbus (PLC/poller scripts) + tcpdump
-# (capture) + iproute2/iputils-ping (ot-switch SPAN setup needs tc; `just
-# mirror-test` uses ping).
+# (capture) + iproute2/iputils-ping (ot-switch SPAN setup and diagnostics).
 # Baked once so `just up` doesn't apt-get-install in every node —
 # the README's "bake an image when the lab grows" promise.
 # Build: cd lab && docker build -t ot-anom-node:latest -f node.Dockerfile .

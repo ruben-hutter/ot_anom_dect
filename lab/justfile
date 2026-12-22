@@ -187,15 +187,26 @@ sensor-status:
 sensor-logs n='20':
     docker exec {{sensor}} sh -c 'exec tail -n {{n}} -f /var/log/zeek/modbus_detailed.log'
 
-# fit the Tier-1 baseline (k-means + EWMA) on >= 20 min of normal sensor
-# traffic -> data/baseline/{kmeans.joblib,ewma.json}; the traffic must be normal
+# fit the Tier-1 baseline (k-means + EWMA) on >= 20 complete minutes of
+# normal sensor traffic (~22 min live capture) -> data/baseline/. Boundary
+# minutes in a growing log may be partial, so exclude both from model fitting.
 train-baseline log=sensor_log:
     #!/bin/sh
     set -e
     mkdir -p data/baseline
-    python3 featurize.py --zeek {{log}} --out data/baseline/windows.csv
-    python3 detect_kmeans.py --in data/baseline/windows.csv --out data/baseline/alerts-kmeans.csv --model-out data/baseline/kmeans.joblib
-    python3 detect_ewma.py --in data/baseline/windows.csv --out data/baseline/alerts-ewma.csv --model-out data/baseline/ewma.json
+    python3 featurize.py --zeek {{log}} --out data/baseline/windows-all.csv
+    python3 - <<'EOF'
+    import pandas as pd
+    df = pd.read_csv("data/baseline/windows-all.csv")
+    full = df.iloc[1:-1]
+    if len(full) < 20:
+        raise SystemExit(f"train-baseline: {len(full)} complete windows after boundary trim; need >= 20")
+    full.to_csv("data/baseline/windows.csv", index=False)
+    print(f"train-baseline: fitting all {len(full)} complete normal windows "
+          f"(excluded first/last potentially partial windows)")
+    EOF
+    python3 detect_kmeans.py --in data/baseline/windows.csv --out data/baseline/alerts-kmeans.csv --model-out data/baseline/kmeans.joblib --train-fraction 1.0
+    python3 detect_ewma.py --in data/baseline/windows.csv --out data/baseline/alerts-ewma.csv --model-out data/baseline/ewma.json --train-fraction 1.0
     echo "-> data/baseline/{kmeans.joblib,ewma.json}  (run the daemon: just detect --baseline data/baseline)"
 
 # run the live Tier-1 detector daemon (tails the sensor log, 60 s windows,

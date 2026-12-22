@@ -3,7 +3,7 @@
 
 Emits clab-ot-anom.clab.yml (deployed by containerlab and the VS Code
 Containerlab extension) and prints the node facts the justfile loops over —
-no node name or per-PLC profile is hardcoded twice. 18 devices: 10 PLCs with
+no node name or per-PLC profile is hardcoded twice. 17 containers: 10 PLCs with
 individual heated-loop process profiles, 4 pollers (hmi-1/hmi-2 2 s / 3 s
 over half the fleet each, scada-1 5 s over all PLCs, historian-1 30 s
 FC4-only), 2 op consoles — all wired to an `ot-switch` (a linux bridge +
@@ -53,8 +53,8 @@ OPS = ["op-1", "op-2"]
 
 # --- OT data plane (separate from the containerlab mgmt network) -------------
 # Every OT device gets a second link into `ot-switch`, a linux bridge node.
-# It also hosts the SPAN: egress traffic on its PLC-facing port is mirrored to
-# the sensor's port. The sensor sees the mirrored copies but holds NO IP on
+# It also hosts the SPAN: ingress traffic on every OT-device port is mirrored
+# to the sensor's port. The sensor sees the mirrored copies but holds NO IP on
 # this network — a passive tap.
 OT_SUBNET = "172.31.100"          # OT data plane prefix (mgmt is 172.27.100)
 OT_PLC_IP = f"{OT_SUBNET}.{{101 + i}}"   # per-PLC static ip (i = fleet index)
@@ -124,7 +124,7 @@ def emit_yaml() -> str:
         "# Fleet: 10 PLCs (individual process profiles) + 4 pollers (HMI/HMI/SCADA/",
         "# historian) + 2 operator consoles = 16 OT devices, all dual-homed: eth0",
         "# mgmt (SSH/just) + eth1 OT data plane through ot-switch. ot-switch SPANs",
-        "# its PLC-facing egress to the passive Zeek sensor (no OT IP on the sensor).",
+        "# every OT port's ingress to the passive Zeek sensor (no sensor OT IP).",
         "# Deploying also starts every PLC sim (exec lines); the sensor's Zeek runs",
         "# from its image CMD. Pollers start via `just run`.",
         "name: ot-anom",
@@ -176,10 +176,10 @@ def emit_yaml() -> str:
             f'        - sh -c "ip addr add {ot_ip(name)}/{OT_MASK} dev eth1"',
         ]
     # OT data-plane switch: bridge + static mirror towards the sensor port.
-    # The justfile's `ot-switch-setup` recipe (topology exec) configures it.
+    # The topology exec configures the bridge and mirrors at deploy.
     lines += [
         "    # OT data-plane switch: L2 bridge for all eth1 links; tc mirred",
-        "    # mirrors PLC-facing egress to the sensor port (SPAN). See",
+        "    # mirrors every OT port's ingress to the sensor port (SPAN). See",
         "    # switch_setup_cmd() in the generator.",
         f"    {OT_SWITCH}:",
         "      kind: linux",

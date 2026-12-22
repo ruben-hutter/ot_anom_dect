@@ -625,7 +625,7 @@ def selftest() -> None:
         assert tsv_parsed[0]["values"] == [213, 1], tsv_parsed
 
         # end-to-end through the REAL vendored icsnpp scripts + zeek, if
-        # available (nix dev shell has no zeek; the sensor image does)
+        # available on PATH (the sensor image also carries it)
         zeek = shutil.which("zeek")
         if zeek is not None:
             icsnpp = Path(__file__).parent / "icsnpp"

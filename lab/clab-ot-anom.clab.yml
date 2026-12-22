@@ -2,7 +2,7 @@
 # Fleet: 10 PLCs (individual process profiles) + 4 pollers (HMI/HMI/SCADA/
 # historian) + 2 operator consoles = 16 OT devices, all dual-homed: eth0
 # mgmt (SSH/just) + eth1 OT data plane through ot-switch. ot-switch SPANs
-# its PLC-facing egress to the passive Zeek sensor (no OT IP on the sensor).
+# every OT port's ingress to the passive Zeek sensor (no sensor OT IP).
 # Deploying also starts every PLC sim (exec lines); the sensor's Zeek runs
 # from its image CMD. Pollers start via `just run`.
 name: ot-anom
@@ -161,7 +161,7 @@ topology:
       exec:
         - sh -c "ip addr add 172.31.100.32/24 dev eth1"
     # OT data-plane switch: L2 bridge for all eth1 links; tc mirred
-    # mirrors PLC-facing egress to the sensor port (SPAN). See
+    # mirrors every OT port's ingress to the sensor port (SPAN). See
     # switch_setup_cmd() in the generator.
     ot-switch:
       kind: linux

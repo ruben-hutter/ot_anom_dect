@@ -108,7 +108,7 @@ image — `just up` rebuilds it when missing). `just up` also builds
 | `just sensor-status` | sensor container, Zeek log files, SPAN filters on the switch, `modbus_detailed.log` size, inbox count |
 | `just sensor-logs [n=20]` | follow the sensor's live Modbus dissection |
 | `just sensor-build` | rebuild `ot-anom-sensor:latest` |
-| `just train-baseline [log]` | fit the Tier-1 baseline (k-means joblib + EWMA limits JSON) on ≥ 20 min of **normal** sensor traffic → `data/baseline/` |
+| `just train-baseline [log]` | fit both models on ≥ 20 complete minutes of **normal** sensor traffic (~22 min live capture; exclude potentially partial first/last minutes) → `data/baseline/` |
 | `just detect [args…]` | run the live Tier-1 detector daemon (live warmup by default; `--baseline data/baseline`, `--warmup N`, `--replay --log FILE`) → incident bundles in `data/tier2-inbox/` |
 | `just detect-replay <log> [inbox]` | push a whole sensor log through the detector at once (offline) |
 | `just inject-flood [secs=120] [plc] [op]` | inject an anomaly: unauthorized FC6 setpoint writes every 2 s |
@@ -231,9 +231,14 @@ q99 of training scores) and **EWMA** (`detect_ewma.py`'s control chart on
 winsorized, latched alarms). Both channels either load a **pre-trained
 baseline** (`just train-baseline` → `data/baseline/{kmeans.joblib,ewma.json}`,
 the exact artifacts `detect_kmeans.py --model-out` / `detect_ewma.py
---model-out` write) or learn **live** from the first `--warmup` minutes
+--model-out` write). Both models are fitted on **all** complete normal minutes;
+the accompanying `windows.csv` also initializes the pre-trained EWMA's chart
+history. Alternatively, learn **live** from the first `--warmup` minutes
 (default 15, minimum 10) of observed traffic; the window history persists in
-`data/sensor-state/` so a restart resumes warm.
+`data/sensor-state/` so a restart resumes warm. On a fresh live start, existing
+log records seed the 5-minute evidence buffer but are not scored as new alerts;
+scoring begins with the first complete minute after startup (`--replay` still
+processes an entire historical log).
 
 On a detection (either channel, then a `--cooldown` of 10 min) it writes an
 incident bundle for the (simulated) Tier-2 analyst into `data/tier2-inbox/`:

@@ -8,7 +8,7 @@
 #
 # Build: cd lab && docker build -t ot-anom-sensor:latest -f sensor.Dockerfile .
 # (just up / just sensor-build rebuilds it when missing — touch this file or
-#  the vendored icsnpp/ scripts to force a rebuild.)
+#  the vendored icsnpp/ scripts and run `just sensor-build` after changes.)
 
 FROM zeek/zeek:7.2.1
 
@@ -29,6 +29,6 @@ RUN printf 'redef LogAscii::use_json = T;\nredef LogAscii::json_timestamps = JSO
 # point; explicit so `zeek -i eth1 entry` pulls in icsnpp + sensor-local).
 RUN printf '@load local\n' > /usr/local/zeek/share/zeek/site/entry.zeek
 
-# containerlab starts this via the topology exec line: sniff the mirrored OT
-# interface eth1 forever (no IP configured on it — passive), logs in /var/log/zeek.
+# The image command sniffs the mirrored OT interface eth1 forever (no IP
+# configured on it — passive), with logs in /var/log/zeek.
 CMD ["sh", "-c", "cd /var/log/zeek && exec zeek -i eth1 entry"]

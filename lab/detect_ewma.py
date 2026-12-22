@@ -67,8 +67,8 @@ def detect(
     winsor_sigma: float = 10.0,
 ) -> tuple[pd.DataFrame, dict]:
     """Return (alerts_df with window_id/score/alert, info dict with internals)."""
-    n_train = int(len(df) * train_fraction)
-    if not 0 < train_fraction < 1 or n_train < 10:
+    n_train = len(df) if train_fraction == 1.0 else int(len(df) * train_fraction)
+    if not 0 < train_fraction <= 1 or n_train < 10:
         raise SystemExit(f"error: --train-fraction {train_fraction} leaves <10 train windows for {len(df)} rows")
 
     x = df[features].apply(pd.to_numeric, errors="coerce")
