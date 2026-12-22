@@ -245,6 +245,9 @@ def sensor_once() -> str:
     deadline = time.monotonic() + 12
     matches = []
     while time.monotonic() < deadline:
+        # Re-read from scratch: repeated polls must not count the same log row
+        # again before Zeek has emitted the matched request/response record.
+        matches = []
         if SENSOR_LOG.exists():
             for line in SENSOR_LOG.read_text().splitlines():
                 if not line.startswith("{"):
