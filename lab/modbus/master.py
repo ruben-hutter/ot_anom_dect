@@ -5,8 +5,8 @@ One persistent Modbus/TCP session per target PLC: each scan cycle reads PV +
 heater (FC4) of every target in turn and checks setpoints (FC3) every Nth
 cycle; never writes. This fixed-period, read-mostly, multi-target scan
 pattern is the lab's "normal" traffic baseline. Targets are resolved to
-their OT data-plane IPs (gen_topology.ot_ip — 172.31.100.x over eth1); bare
-hostnames still work for the 1-PLC smoke-test mode. Flaky targets are logged
+their zoned OT data-plane IPs (gen_topology.ot_ip — 172.31.100/101/102.x
+over eth1); bare hostnames still work for the 1-PLC smoke-test mode. Flaky targets are logged
 and retried next cycle; Ctrl-C ends the poll cleanly.
 
     python3 master.py [host ...] [--targets a,b,c] [--interval SECONDS]

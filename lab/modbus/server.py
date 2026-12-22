@@ -9,7 +9,9 @@ wire-traffic-only. Every process parameter is a CLI flag so gen_topology.py
 can give each PLC its own dynamics; bare `python3 server.py` matches the
 original 1-PLC lab. In the fleet the generator passes `--bind <OT IP>` so the
 slave listens on the node's OT data-plane address only: the mgmt network
-never carries Modbus, so the SPAN sensor sees every request.
+never carries Modbus. `--trusted` closes connections from other L2-reachable
+peers and `--writers` returns exception 0x01 for unauthorized FC5/6/15/16;
+omitting both flags leaves the standalone server unrestricted.
 """
 import logging
 
@@ -28,7 +30,9 @@ from pymodbus.datastore import (  # noqa: E402
     ModbusServerContext,
     ModbusSlaveContext,
 )
+from pymodbus.pdu import ModbusExceptions  # noqa: E402
 from pymodbus.server import StartTcpServer  # noqa: E402
+from pymodbus.server.async_io import ModbusConnectedRequestHandler  # noqa: E402
 
 # --- process simulation defaults (temperatures in tenths of °C) ---
 AMBIENT = 200      # ambient temperature 20.0 °C; PV starts here
@@ -61,6 +65,54 @@ NAME = "plc"  # node name for log lines (set from --name / hostname)
 
 def out(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {NAME}: {msg}", flush=True)
+
+
+class PolicyRequestHandler(ModbusConnectedRequestHandler):
+    """Pymodbus 3.0 request handler with connection and write allowlists.
+
+    Class attributes are configured once by main before StartTcpServer. None
+    means unrestricted, preserving the bare standalone-server behaviour.
+    """
+
+    trusted: frozenset[str] | None = None
+    writers: frozenset[str] | None = None
+    WRITE_FCS = frozenset({5, 6, 15, 16})
+
+    def peer_ip(self) -> str:
+        peer = self.transport.get_extra_info("peername")
+        return peer[0] if peer else "unknown"
+
+    def connection_made(self, transport):
+        peer = transport.get_extra_info("peername")
+        peer_ip = peer[0] if peer else "unknown"
+        if self.trusted is not None and peer_ip not in self.trusted:
+            # Initialize the attributes the parent connection_lost expects,
+            # but do not start a Modbus handler or register an active client.
+            self.transport = transport
+            self.client_address = peer
+            out(f"refused connection from {peer_ip}")
+            transport.close()
+            return
+        super().connection_made(transport)
+
+    def execute(self, request, *addr):
+        peer_ip = self.peer_ip()
+        fc = request.function_code
+        if self.writers is not None and fc in self.WRITE_FCS and peer_ip not in self.writers:
+            out(f"rejected write from {peer_ip} fc={fc}")
+            response = request.doException(ModbusExceptions.IllegalFunction)
+            response.transaction_id = request.transaction_id
+            response.unit_id = request.unit_id
+            self.send(response, *addr)
+            return
+        super().execute(request, *addr)
+
+
+def parse_ip_list(value: str | None) -> frozenset[str] | None:
+    """Parse comma-separated peers; distinguish no flag from an empty list."""
+    if value is None:
+        return None
+    return frozenset(ip.strip() for ip in value.split(",") if ip.strip())
 
 
 class LoggingSlaveContext(ModbusSlaveContext):
@@ -152,6 +204,12 @@ def parse_args():
     ap.add_argument("--bind", default="0.0.0.0",
                     help="local address to listen on (default 0.0.0.0; the lab "
                          "binds each PLC to its OT data-plane IP)")
+    ap.add_argument("--trusted", default=None, metavar="IP,...",
+                    help="close connections from peers outside this list "
+                         "(default: trust every peer)")
+    ap.add_argument("--writers", default=None, metavar="IP,...",
+                    help="peers allowed to use FC5/6/15/16; others receive "
+                         "Modbus exception 0x01 (default: every trusted peer)")
     return ap.parse_args()
 
 
@@ -178,7 +236,10 @@ def main() -> None:
         f"sim: process simulation running ({1 / a.tick:.1f} Hz tick, "
         f"ambient {a.ambient / 10:.1f} C, hysteresis ±{a.hysteresis / 10:.1f} C)"
     )
-    StartTcpServer(context=context, address=(a.bind, 502))
+    PolicyRequestHandler.trusted = parse_ip_list(a.trusted)
+    PolicyRequestHandler.writers = parse_ip_list(a.writers)
+    StartTcpServer(context=context, address=(a.bind, 502),
+                   handler=PolicyRequestHandler)
 
 
 if __name__ == "__main__":

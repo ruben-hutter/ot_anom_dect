@@ -1,8 +1,8 @@
-# ot-anom lab — 16-node OT fleet in containerlab (10 PLCs, 4 pollers,
-# 2 op consoles) on an OT data-plane switch with a passive Zeek sensor, plus
-# the offline pipeline and the live Tier-1 detector. No node name is
-# hardcoded here: every loop comes from gen_topology.py (which also emits
-# clab-ot-anom.clab.yml).
+# ot-anom lab — 16-node OT fleet in three VLAN zones behind a stateful
+# firewall, with PLC device allowlists and a passive Zeek sensor. The offline
+# pipeline and live Tier-1 detector share the same fleet definitions. No node
+# name is hardcoded here: every loop comes from gen_topology.py (which also
+# emits clab-ot-anom.clab.yml and fw/nftables.conf).
 
 # fleet facts (from the generator — the single source of truth)
 tpl := 'clab-ot-anom.clab.yml'
@@ -10,7 +10,7 @@ image := 'ot-anom-node:latest'
 sensor_image := 'ot-anom-sensor:latest'
 plcs := `python3 gen_topology.py --names plc`
 masters := `python3 gen_topology.py --names master`
-n_containers := `python3 gen_topology.py --names containers | wc -w`   # 16 OT devices + ot-switch + sensor
+n_containers := `python3 gen_topology.py --names containers | wc -w`   # 16 OT devices + ot-switch + ot-fw + sensor
 sensor := 'clab-ot-anom-sensor'
 sensor_log := 'data/sensor-logs/modbus_detailed.log'
 
@@ -18,16 +18,26 @@ sensor_log := 'data/sensor-logs/modbus_detailed.log'
 default:
     @just --list
 
-# deploy the lab: {{n_containers}} containers = 16 OT devices + ot-switch (SPAN) + the
-# passive Zeek sensor. Builds both images when missing; PLC sims auto-start via
-# topology exec; the sensor's Zeek starts from its image CMD.
-up:
-    docker image inspect {{image}} >/dev/null 2>&1 || docker build -t {{image}} -f node.Dockerfile .
-    docker image inspect {{sensor_image}} >/dev/null 2>&1 || just sensor-build
+# deploy the lab: {{n_containers}} containers = 16 OT devices + ot-switch (VLAN/SPAN)
+# + ot-fw (stateful inter-zone policy) + the passive Zeek sensor. Build the node
+# image when missing or older than node.Dockerfile, so nftables cannot go stale.
+up: topology
+    #!/bin/sh
+    set -eu
+    if ! docker image inspect {{image}} >/dev/null 2>&1; then
+      {{just_executable()}} node-build
+    else
+      created=$(docker image inspect {{image}} --format '{{'{{'}}.Created{{'}}'}}')
+      if [ "$(stat -c %Y node.Dockerfile)" -gt "$(date -d "$created" +%s)" ]; then
+        echo "node.Dockerfile is newer than {{image}}; rebuilding..."
+        {{just_executable()}} node-build
+      fi
+    fi
+    docker image inspect {{sensor_image}} >/dev/null 2>&1 || {{just_executable()}} sensor-build
     mkdir -p data/sensor-logs data/tier2-inbox
     clab dep -t {{tpl}}
-    @echo "lab is up: {{n_containers}} containers (16 OT devices + ot-switch + sensor), PLC sims running."
-    @echo "try: just hello | just run | just sp | just capture | just detect | just sensor-status"
+    echo "lab is up: {{n_containers}} containers (16 OT devices + ot-switch + ot-fw + sensor), PLC sims running."
+    echo "try: just hello | just run | just sp | just policy-check | just capture | just sensor-status"
 
 # smoke test every PLC: operator setpoint write (FC6) + read-back (FC4/FC3)
 hello:
@@ -63,6 +73,14 @@ run secs='30':
 # e.g. `just sp 300 plc-07 op-2`
 sp tenths='250' plc='plc-01' op='op-1':
     docker exec clab-ot-anom-{{op}} python3 /opt/modbus/op.py {{plc}} {{tenths}}
+
+# live test: allowed matrix, firewall drops, PLC trust/writes, P0, sensor once
+policy-check:
+    python3 policy_check.py
+
+# show the generated live nftables rules/counters and recent denied packets
+fw-log:
+    docker exec clab-ot-anom-ot-fw sh -c 'nft list ruleset; echo "--- recent drops ---"; dmesg | grep OT_FW_DROP | tail -20 || true'
 
 # ---- offline data pipeline (host-side scripts, no lab needed) ----
 
@@ -170,6 +188,10 @@ check:
 
 # ---- passive sensor (Zeek + icsnpp-modbus on the SPAN port) + Tier-1 detector ----
 
+# rebuild the node image explicitly after dependency/Dockerfile changes
+node-build:
+    docker build -t {{image}} -f node.Dockerfile .
+
 # build the sensor image (zeek + vendored icsnpp scripts; see sensor.Dockerfile)
 sensor-build:
     docker build -t {{sensor_image}} -f sensor.Dockerfile .
@@ -256,7 +278,7 @@ benchmark hours-train='12' hours-normal-eval='4' recovery-min='60' seed='42':
     python3 benchmark.py --hours-train {{hours-train}} --hours-normal-eval {{hours-normal-eval}} --recovery-min {{recovery-min}} --seed {{seed}}
     python3 report.py
 
-# regenerate clab-ot-anom.clab.yml from gen_topology.py (fleet definition)
+# regenerate the containerlab topology and matching nftables traffic matrix
 topology:
-    python3 gen_topology.py --out {{tpl}}
-    @echo "regenerated {{tpl}} — commit it if the fleet changed"
+    python3 gen_topology.py --out {{tpl}} --fw-out fw/nftables.conf
+    @echo "regenerated {{tpl}} + fw/nftables.conf — commit both if the fleet changed"

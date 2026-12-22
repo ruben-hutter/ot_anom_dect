@@ -710,7 +710,11 @@ def selftest() -> None:
         recs = LogTailer(tsv_log).read()
         assert len(recs) == 55 and all(isinstance(json.loads(r), dict) for r, _e in recs), len(recs)
         assert recs[0][1]["fc"] == 4 and recs[0][1]["values"] == [json.loads(flood_lines[0])["response_values"][0], json.loads(flood_lines[0])["response_values"][1]]
-        assert recs[0][1]["src"].startswith("172.31.100.") and any(e["fc"] == 6 for _r, e in recs)
+        assert recs[0][1]["src"].startswith("172.31.")
+        assert {e["src"] for _r, e in recs} & {
+            simulate.MASTER_IPS["scada-1"], simulate.MASTER_IPS["historian-1"]
+        }
+        assert any(e["fc"] == 6 and e["src"] == simulate.OP_IP for _r, e in recs)
         print("[PASS] TSV sensor log tailing (Zeek default writer) -> JSONL slices")
     print("=== detector selftest OK ===")
 

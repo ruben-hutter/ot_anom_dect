@@ -2,37 +2,78 @@
 
 A containerlab network that behaves like a small real installation — **16 OT
 devices**: 10 PLCs with individual process dynamics, 4 pollers (two line
-HMIs, a site SCADA, a historian) and 2 operator consoles, wired through an
-**OT data-plane switch with a SPAN port** and watched by a **passive Zeek
-sensor**. Every node is dual-homed: `eth0` on the pinned `172.27.100.0/24`
-mgmt network (docker exec / `just`), `eth1` on the OT data plane
-`172.31.100.0/24` where the Modbus traffic lives. PLCs serve Modbus on their
-OT address only and no node forwards between its two interfaces, so `eth0`
-carries management traffic alone and the SPAN sees every Modbus byte:
+HMIs, a site SCADA, a historian) and 2 operator consoles, segmented into
+**three VLAN zones** with a **stateful nftables firewall** and watched by a
+**passive Zeek sensor**. Together with `ot-switch`, `ot-fw`, and `sensor`, the
+lab has **19 containers**. Every OT device is dual-homed: `eth0` on the pinned
+`172.27.100.0/24` management network (docker exec / `just`), `eth1` on its OT
+zone. PLCs serve Modbus on their OT address only; only `ot-fw` enables IPv4
+forwarding, and management never carries Modbus.
 
 ```
-   operator (you)                        HMI/SCADA/historian (4 pollers)
-   `just sp 300 plc-07` ──┐         fixed-period FC4 scans, FC3 checks,
-                          ▼         different intervals + target lists
-   ┌──────────────────────────────────────────────────────────────────┐
-   │ plc-01 … plc-10 :502 — Modbus TCP PLCs (unit id 1), each with    │
-   │ its own register map + heated-loop process simulation             │
-   └──────────────────────────────┬───────────────────────────────────┘
-                          eth1    │  eth1                 eth1
-   ┌──────────────────────────────┴───────────────────────────────────┐
-   │ ot-switch — linux bridge br0 (OT data plane 172.31.100.0/24);    │
-   │ clsact ingress mirrors on every OT port = SPAN ──► eth18         │
-   └──────────────────────────────────────────────┬───────────────────┘
-                                                  │ eth18 (mirror only)
-                                   ┌──────────────┴───────────────────┐
-                                   │ sensor — Zeek + icsnpp-modbus,   │
-                                   │ NO IP on the OT plane; JSON logs │
-                                   │ → data/sensor-logs/ (host bind)  │
-                                   └──────────────────────────────────┘
-                                                  │
-                                   sensor/detector.py (Tier-1: k-means + EWMA)
-                                   → data/tier2-inbox/incident-*/ (Tier-2)
+ field / VLAN 100        supervisory / VLAN 101       operators / VLAN 102
+ plc-01…plc-10           scada-1 .11                  op-1 .31
+ hmi-1 .11, hmi-2 .12    historian-1 .12              op-2 .32
+         \                         |                         /
+          +----------- ot-switch: managed br0 --------------+
+                      VLAN-aware access ports
+                 eth17/100     eth18/101     eth19/102
+                       \           |             /
+                        +-------- ot-fw --------+
+                           nftables forward chain
+                       default deny, no NAT, no eth0 Modbus
+
+ ot-switch eth1…eth16: endpoint ingress mirrors ──► eth20 ──► sensor
+ (firewall ports are NOT mirrored)                  Zeek + icsnpp-modbus
+                                                   no IP on the OT plane
+                                                         │
+                                      sensor/detector.py (k-means + EWMA)
+                                      → data/tier2-inbox/incident-*/ (Tier-2)
 ```
+
+The management plane also connects to `ot-switch`, `ot-fw`, and `sensor` for
+containerlab/docker administration; it is out-of-band and is intentionally
+absent from the Modbus data paths above.
+
+## Zones, routes, and enforcement
+
+| zone | VLAN | subnet | members (host part) | `ot-fw` address |
+|---|---:|---|---|---|
+| `field` | 100 | `172.31.100.0/24` | `plc-01`…`plc-10` `.101–.110`; `hmi-1` `.11`; `hmi-2` `.12` | `172.31.100.1` |
+| `supervisory` | 101 | `172.31.101.0/24` | `scada-1` `.11`; `historian-1` `.12` | `172.31.101.1` |
+| `operators` | 102 | `172.31.102.0/24` | `op-1` `.31`; `op-2` `.32` | `172.31.102.1` |
+
+Every OT endpoint has static routes to only the *other* two zone prefixes via
+its zone's `ot-fw` address. The management default route on `eth0` is untouched
+and no endpoint enables forwarding. `ot-fw` uses three untagged access ports,
+keeps source/destination IPs unchanged (**no NAT**), allows ICMP echo for
+diagnostics, and counts/logs all denied forwarded packets (`just fw-log`).
+
+| Flow | Enforcement and result |
+|---|---|
+| `hmi-1` → `plc-01…05`; `hmi-2` → `plc-06…10`, reads | Allowed entirely inside field VLAN by L2; each PLC also trusts only its assigned masters + both operators. |
+| `scada-1` / `historian-1` → every PLC, reads | Allowed by an explicit `ot-fw` tcp/502 rule and the PLC trust list. |
+| either operator → every PLC, reads/writes | Allowed by `ot-fw` tcp/502; the two operator IPs are each PLC's only permitted FC5/6/15/16 writers. |
+| another same-zone peer → a PLC (for example `hmi-2` → `plc-01`) | L2 reaches the PLC, so the PLC closes the TCP connection without a Modbus response and logs `refused connection from …`. |
+| trusted non-operator (including historian) writes FC5/6/15/16 | PLC returns Modbus exception **0x01**, leaves the datastore unchanged, and logs `rejected write from …`. |
+| any other inter-zone flow (including PLC/HMI-initiated and operators → supervisory) | `ot-fw` default deny: timeout/drop, counter, `OT_FW_DROP` log. |
+| management address → PLC :502 | Connection refused: each PLC binds only its OT address (P0 invariant). |
+
+The generator derives all 50 firewall allows and every PLC trust/writer list
+from `MASTERS`, `PLCS`, and `OPS`, then writes `clab-ot-anom.clab.yml` **and**
+`fw/nftables.conf`. Run `just topology` after changing either fleet addresses
+or the traffic matrix; never hand-edit the generated files.
+
+### Exactly-once sensor visibility across the firewall
+
+The sensor mirrors ingress on all 16 **endpoint** switch ports only. It sees a
+request once at the master's port and its response once at the PLC's port;
+`ot-fw` access ports deliberately have no mirrors, so forwarded copies do not
+become duplicate transactions. Since there is no NAT, Zeek retains the real
+supervisory (`172.31.101.x`) and operator (`172.31.102.x`) addresses. A flow
+blocked by `ot-fw` appears only as a half-open TCP/SYN attempt, not as a
+successful Modbus exchange; a PLC-refused connection likewise yields no Modbus
+response, while a write-policy rejection is visible as a Modbus exception.
 
 The traffic this fleet generates — multi-master, multi-PLC, read-mostly,
 fixed-period — is the "normal" baseline for anomaly detection.
@@ -55,8 +96,9 @@ own PATH and checks the binary's setuid bit itself (the dev shell's
 | `scada-1` | site SCADA (`modbus/master.py`): slower 5 s scan over **all** PLCs, checks setpoints more often. |
 | `historian-1` | logging poller (`modbus/master.py`): slowest sweep (30 s), FC4 only — never reads setpoints. |
 | `op-1`, `op-2` | operator consoles (`modbus/op.py`): rare single FC6 setpoint writes, on demand via `just sp`. |
-| `ot-switch` | OT data-plane switch (node image): `br0` linux bridge over every node's `eth1`; a `clsact` ingress `mirred` filter on each OT port mirrors all traffic to the sensor port (`switch_setup_cmd()` in the generator — a mirror on br0's *egress* would see nothing, forwarded frames bypass it). |
-| `sensor` | passive tap (`ot-anom-sensor:latest`): Zeek 7.2 + vendored `cisagov/icsnpp-modbus` sniffing the mirror port; no IP on the OT plane. JSON logs land in `data/sensor-logs/` on the host (`modbus_detailed.log` is what the detector tails). |
+| `ot-switch` | managed OT data-plane switch (node image): `br0` with `vlan_filtering=1`, one access PVID per zone, and three untagged access ports for `ot-fw`. A `clsact` ingress `mirred` filter on each **endpoint** port mirrors traffic to `eth20`/sensor (`switch_setup_cmd()` in the generator). Firewall ports and the sensor port are not mirror sources. |
+| `ot-fw` | the only forwarding container (`ip_forward=1`): nftables stateful default-deny inter-zone firewall, generated explicit tcp/502 matrix, diagnostic ICMP echo, denied-packet counters/logs, no NAT. |
+| `sensor` | passive tap (`ot-anom-sensor:latest`): Zeek 7.2 + vendored `cisagov/icsnpp-modbus` sniffing `eth20`'s mirror; no IP on the OT plane. JSON logs land in `data/sensor-logs/` on the host (`modbus_detailed.log` is what the detector tails). |
 
 Pollers run on demand (`just run` / `just capture` start them, they exit
 after the duration); the PLC sims run from deploy until `just down`.
@@ -80,35 +122,37 @@ copies of the same conversation (see `PLCS` in `gen_topology.py`). Examples:
 
 ### Node image
 
-`just up` builds `ot-anom-node:latest` from `node.Dockerfile` when missing
-(digest-pinned debian:bookworm-slim + python3-pymodbus + tcpdump — no
-per-node apt-get at deploy). Rebuild after changing `node.Dockerfile`:
-`docker build -t ot-anom-node:latest -f node.Dockerfile .` (or delete the
-image — `just up` rebuilds it when missing). `just up` also builds
+`just up` builds `ot-anom-node:latest` from `node.Dockerfile` when missing or
+older than that Dockerfile (digest-pinned debian:bookworm-slim + python3-pymodbus
++ tcpdump + iproute2 + nftables — no per-node apt-get at deploy). To rebuild
+explicitly, run `just node-build`. `just up` also builds
 `ot-anom-sensor:latest` from `sensor.Dockerfile` when missing (upstream
 `zeek/zeek` image + the vendored `icsnpp/` scripts installed under
 `share/zeek/site`, a `local.zeek` policy with JSON logging, and
-`zeek -i eth1` as the entry command). Rebuild after changing either:
-`just sensor-build`.
+`zeek -i eth1` as the entry command). Rebuild after changing the sensor image
+or scripts with `just sensor-build`.
 
 ## Recipes (`just`, run from this directory)
 
 | Recipe | What it does |
 |---|---|
-| `just up` | deploy all 18 containers (16 OT devices + `ot-switch` + `sensor`; builds both images when missing) and auto-start the PLC sims + Zeek (topology `exec` lines / image CMD) |
+| `just up` | deploy all **19 containers** (16 OT devices + `ot-switch` + `ot-fw` + `sensor`), regenerating topology/policy and rebuilding a missing/stale node image; auto-start PLC sims + Zeek |
 | `just hello` | smoke test **every PLC**: operator FC6 setpoint write + FC4/FC3 read-back via `op-1` |
 | `just run [secs=30]` | start all 4 pollers for `secs`, then show excerpts across the fleet |
 | `just sp [tenths=250] [plc=plc-01] [op=op-1]` | operator writes the setpoint, e.g. `just sp 300 plc-07 op-2` |
+| `just policy-check` | live full allow matrix + representative inter-zone drops/counters + PLC refusals and write exception 0x01 + P0 management isolation + sensor exactly-once check; non-zero on any failure |
+| `just fw-log` | show live nftables rules/counters and recent `OT_FW_DROP` kernel-log lines |
 | `just capture [secs=30]` | tcpdump port 502 on **all** PLCs (`eth1`, the OT plane) + run the pollers → per-PLC pcaps in `data/capture-<ts>/`, a merged fleet view `data/capture-<ts>.pcap`, and a copy of the sensor's `modbus_detailed.log` |
 | `just down` | tear down |
 | `just check` | run all offline selftests (generator, simulator, featurizer incl. `--zeek`, detectors, live sensor detector replay/escalation, benchmark) |
-| `just topology` | regenerate `clab-ot-anom.clab.yml` from `gen_topology.py` |
+| `just topology` | regenerate `clab-ot-anom.clab.yml` and `fw/nftables.conf` from `gen_topology.py` |
 | `just simulate [hours=1] [scenario=normal]` | **offline**: simulate traffic → `data/sim-<scenario>.jsonl` (no lab needed) |
 | `just featurize <events…> [out]` | **offline**: events.jsonl → `windows.csv` |
 | `just featurize-pcap <pcap…> [out]` | pcap(s) → `windows.csv` (tshark runs on the host; glob ok) |
 | `just featurize-zeek <log…> [out]` | sensor Zeek `modbus_detailed.log` (JSON lines or TSV) → `windows.csv` |
 | `just sensor-status` | sensor container, Zeek log files, SPAN filters on the switch, `modbus_detailed.log` size, inbox count |
 | `just sensor-logs [n=20]` | follow the sensor's live Modbus dissection |
+| `just node-build` | rebuild `ot-anom-node:latest` (also automatic when missing/older than `node.Dockerfile` at `just up`) |
 | `just sensor-build` | rebuild `ot-anom-sensor:latest` |
 | `just train-baseline [log]` | fit both models on ≥ 20 complete minutes of **normal** sensor traffic (~22 min live capture; exclude potentially partial first/last minutes) → `data/baseline/` |
 | `just detect [args…]` | run the live Tier-1 detector daemon (live warmup by default; `--baseline data/baseline`, `--warmup N`, `--replay --log FILE`) → incident bundles in `data/tier2-inbox/` |
@@ -163,7 +207,7 @@ the live sensor daemon (`sensor/detector.py`):
 time, src = master; `values` from the response, `null` if absent/exception):
 
 ```json
-{"ts": 1765000000.5, "src": "172.31.100.11", "dst": "172.31.100.101", "unit_id": 1,
+{"ts": 1765000000.5, "src": "172.31.101.11", "dst": "172.31.100.101", "unit_id": 1,
  "fc": 4, "addr": 0, "count": 2, "values": [213, 1], "exception": false}
 ```
 
@@ -215,8 +259,8 @@ multiple episodes continuously without poller phase resets across boundaries:
 ### Passive sensor (Zeek + icsnpp-modbus) and the live Tier-1 detector
 
 The sensor never touches the OT data plane: `ot-switch` copies every frame
-its ports receive to the mirror port, and the sensor's `eth1` has no IP — it
-can only listen. Zeek's built-in Modbus parser plus the vendored
+received on a mirrored **endpoint** port (not an `ot-fw` port) to the mirror
+port, and the sensor's `eth1` has no IP — it can only listen. Zeek's built-in Modbus parser plus the vendored
 `cisagov/icsnpp-modbus` scripts (see `icsnpp/PROVENANCE.md`) dissect it into
 JSON logs (`modbus_detailed.log`: one record per matched request/response
 pair with `func`, `address`, `quantity`, `request_values`, `response_values`,
@@ -235,7 +279,10 @@ baseline** (`just train-baseline` → `data/baseline/{kmeans.joblib,ewma.json}`,
 the exact artifacts `detect_kmeans.py --model-out` / `detect_ewma.py
 --model-out` write). Both models are fitted on **all** complete normal minutes;
 the accompanying `windows.csv` also initializes the pre-trained EWMA's chart
-history. Alternatively, learn **live** from the first `--warmup` minutes
+history. After the zone re-addressing, retrain with `just train-baseline`
+on fresh normal traffic before using `just detect --baseline`; older
+per-IP baselines do not describe the supervisory/operator addresses.
+Alternatively, learn **live** from the first `--warmup` minutes
 (default 15, minimum 10) of observed traffic; the window history persists in
 `data/sensor-state/` so a restart resumes warm. On a fresh live start, existing
 log records seed the 5-minute evidence buffer but are not scored as new alerts;

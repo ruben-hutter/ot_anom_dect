@@ -23,14 +23,18 @@ import tempfile
 from collections import defaultdict
 from pathlib import Path
 
-from gen_topology import MASTERS, PLCS
+from gen_topology import MASTERS, OT_SUBNET, PLCS, ZONES, node_zone
 
-# --- "wire" identity (mirrors gen_topology.py's OT data plane) ------------
-SUBNET = "172.31.100"   # OT data-plane subnet (mgmt plane is 172.27.100)
-MASTER_IPS = {name: f"{SUBNET}.{11 + i}" for i, name in enumerate(MASTERS)}
+# --- "wire" identity (mirrors gen_topology.py's three OT zones) ------------
+SUBNET = OT_SUBNET       # field/PLC subnet (mgmt plane is 172.27.100)
+MASTER_IPS = {
+    name: f"{ZONES[node_zone(name)]['prefix']}."
+          f"{11 + [n for n in MASTERS if node_zone(n) == node_zone(name)].index(name)}"
+    for name in MASTERS
+}
 PLC_IPS = {name: f"{SUBNET}.{101 + i}" for i, name in enumerate(PLCS)}
-OP_IP = f"{SUBNET}.31"      # operator console (op.py): source of FC6 writes
-ROGUE_IP = f"{SUBNET}.99"   # rogue master, rogue-master scenario only
+OP_IP = f"{ZONES['operators']['prefix']}.31"  # operator console: FC6 write source
+ROGUE_IP = f"{SUBNET}.99"   # field-zone rogue master, rogue-master scenario only
 UNIT_ID = 1                 # every PLC serves unit id 1 (lab/modbus/server.py)
 
 # --- process simulation (per-PLC profiles come from gen_topology.PLCS) ------

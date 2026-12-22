@@ -9,7 +9,7 @@ Full results: [`reports/benchmark.md`](reports/benchmark.md).
 
 ```sh
 direnv allow           # activate the nix dev shell (once, at this root)
-cd lab && just up      # 18 containers: 10 PLCs + 4 pollers + 2 op consoles + ot-switch (SPAN) + passive Zeek sensor
+cd lab && just up      # 19 containers: 16 OT devices + VLAN ot-switch + nftables ot-fw + passive Zeek sensor
 just run               # all 4 pollers scan the PLC fleet: watch process values move
 just detect &          # live Tier-1 detector tails the sensor's Zeek log (10 min live warmup)
 just inject-flood 120  # unauthorized FC6 writes -> incident bundle in lab/data/tier2-inbox/
@@ -29,10 +29,12 @@ Details: [`lab/README.md`](lab/README.md).
 
 | Path | What it is |
 |---|---|
-| `lab/justfile` | lab, sensor and offline pipeline commands (`up`, `hello`, `run`, `sp`, `capture`, `sensor-status`, `sensor-logs`, `train-baseline`, `detect`, `inject-flood`, `inbox`, `down`, `topology`, `simulate`, `featurize*`, `benchmark`, `check`) |
-| `lab/gen_topology.py` | fleet definition + topology generator (single source of truth): emits `clab-ot-anom.clab.yml` (OT data plane, SPAN switch, sensor) and node facts |
-| `lab/clab-ot-anom.clab.yml` | generated containerlab topology (10 PLCs, 4 pollers, 2 op consoles, `ot-switch`, `sensor`); edit `gen_topology.py`, run `just topology` |
-| `lab/node.Dockerfile` | node image: digest-pinned debian:bookworm-slim + python3-pymodbus + tcpdump + iproute2 → `ot-anom-node:latest` |
+| `lab/justfile` | lab, sensor and offline pipeline commands (`up`, `hello`, `run`, `sp`, `policy-check`, `fw-log`, `capture`, `sensor-status`, `sensor-logs`, `train-baseline`, `detect`, `inject-flood`, `inbox`, `down`, `topology`, `simulate`, `featurize*`, `benchmark`, `check`) |
+| `lab/gen_topology.py` | fleet, zones, routes and policy definitions (single source of truth): emits the containerlab topology, generated nftables traffic matrix, and node facts |
+| `lab/clab-ot-anom.clab.yml` | generated containerlab topology (16 OT devices, VLAN `ot-switch`, stateful `ot-fw`, `sensor`); edit `gen_topology.py`, run `just topology` |
+| `lab/fw/nftables.conf` | generated default-deny inter-zone firewall policy: each master's targets + both operators to all PLCs, tcp/502 only, no NAT |
+| `lab/policy_check.py` | live full-matrix firewall/PLC/P0 checks + exactly-once inter-zone sensor assertion (`just policy-check`) |
+| `lab/node.Dockerfile` | node image: digest-pinned debian:bookworm-slim + python3-pymodbus + tcpdump + iproute2 + nftables → `ot-anom-node:latest` |
 | `lab/sensor.Dockerfile` | sensor image: `zeek/zeek` + vendored `cisagov/icsnpp-modbus` scripts, JSON logs, sniffing the SPAN port → `ot-anom-sensor:latest` |
 | `lab/icsnpp/` | vendored icsnpp-modbus Zeek scripts (`modbus_detailed.log` etc.; see `PROVENANCE.md`) |
 | `lab/modbus/` | pymodbus scripts bind-mounted into the nodes: `server.py` (PLC + process sim), `master.py` (scan-loop poller), `op.py` (setpoint write) |

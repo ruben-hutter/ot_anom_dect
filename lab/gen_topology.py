@@ -1,27 +1,29 @@
 #!/usr/bin/env python3
-"""Fleet definition + topology generator: the lab's single source of truth.
+"""Fleet definition + topology/policy generator: the lab's source of truth.
 
-Emits clab-ot-anom.clab.yml (deployed by containerlab and the VS Code
-Containerlab extension) and prints the node facts the justfile loops over —
-no node name or per-PLC profile is hardcoded twice. 18 containers: 10 PLCs with
-individual heated-loop process profiles, 4 pollers (hmi-1/hmi-2 2 s / 3 s
-over half the fleet each, scada-1 5 s over all PLCs, historian-1 30 s
-FC4-only), 2 op consoles — all wired to an `ot-switch` (a linux bridge +
-tc-mirred port mirror) — plus a passive Zeek `sensor` watching the mirror.
-The OT plane carries Modbus only (each PLC binds to its OT address) and no
-node routes between the OT plane and the mgmt network.
-Pollers start on demand; PLC sims auto-start via the topology's exec lines
-at deploy; the sensor's Zeek starts via its image CMD.
+Emits clab-ot-anom.clab.yml and fw/nftables.conf, and prints node facts for
+justfile loops. The 19 containers are 16 OT devices, a VLAN-aware ot-switch,
+a stateful ot-fw, and a passive Zeek sensor. OT devices are dual-homed: eth0
+is management-only and eth1 is in one of three OT zones. PLCs bind Modbus to
+their OT address and enforce their trusted-master/write lists; ot-fw permits
+only the generated master->PLC matrix between zones. No node routes between
+management and OT, and no firewall rule performs NAT.
+
+Pollers start on demand; PLC sims, switch configuration, firewall rules, and
+Zeek start at deploy. Never hand-edit either generated output: change this
+file and run `just topology`.
 """
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
 IMAGE = "ot-anom-node:latest"
 SENSOR_IMAGE = "ot-anom-sensor:latest"
 TOPOLOGY = Path(__file__).parent / "clab-ot-anom.clab.yml"
+FW_RULES = Path(__file__).parent / "fw" / "nftables.conf"
 BINDS = ["./modbus:/opt/modbus:ro", "./gen_topology.py:/opt/gen_topology.py:ro"]
 
 # --- PLC process profiles (units: tenths of °C; see modbus/server.py flags) ---
@@ -40,8 +42,7 @@ PLCS: dict[str, dict] = {
     "plc-10": dict(ambient=170, sp=200, heat_gain=2, loss=0.05, hysteresis=5, noise=1, tick=0.5, registers=400),   # struggling freezer
 }
 
-# --- pollers (master.py): scan period s, FC3 setpoint check every Nth cycle
-# (0 = never), target PLCs of the scan loop ---
+# --- pollers (master.py): scan period s, FC3 setpoint check every Nth cycle ---
 MASTERS: dict[str, dict] = {
     "hmi-1": dict(interval=2.0, fc3_every=10,
                   targets=["plc-01", "plc-02", "plc-03", "plc-04", "plc-05"]),
@@ -53,55 +54,98 @@ MASTERS: dict[str, dict] = {
 
 OPS = ["op-1", "op-2"]
 
-# --- OT data plane (separate from the containerlab mgmt network) -------------
-# Every OT device gets a second link into `ot-switch`, a linux bridge node.
-# It also hosts the SPAN: ingress traffic on every OT-device port is mirrored
-# to the sensor's port. The sensor sees the mirrored copies but holds NO IP on
-# this network — a passive tap.
-OT_SUBNET = "172.31.100"          # OT data plane prefix (mgmt is 172.27.100)
-OT_PLC_IP = f"{OT_SUBNET}.{{101 + i}}"   # per-PLC static ip (i = fleet index)
-OT_MASTER_IP = f"{OT_SUBNET}.{{11 + i}}"  # per-poller static ip (i = master index)
-OT_SWITCH = "ot-switch"
-SENSOR = "sensor"
+# --- Purdue-style OT zones; VLAN id is the third IP octet --------------------
+# HMIs remain beside their PLCs in field. Only supervisory and operator traffic
+# crosses ot-fw. eth0 on every node remains the pinned containerlab mgmt net.
+ZONES: dict[str, dict] = {
+    "field": dict(vlan=100, prefix="172.31.100", fw_ip="172.31.100.1", fw_interface="eth1"),
+    "supervisory": dict(vlan=101, prefix="172.31.101", fw_ip="172.31.101.1", fw_interface="eth2"),
+    "operators": dict(vlan=102, prefix="172.31.102", fw_ip="172.31.102.1", fw_interface="eth3"),
+}
+OT_SUBNET = ZONES["field"]["prefix"]  # backwards-compatible field/PLC prefix
 OT_MASK = 24
-# Per network namespace: the dual-homed OT nodes and the switch never route
-# between the mgmt network and the OT plane (bridging needs no forwarding).
-NO_FORWARD = "echo 0 > /proc/sys/net/ipv4/ip_forward"
+OT_SWITCH = "ot-switch"
+OT_FW = "ot-fw"
+SENSOR = "sensor"
+OT_DEVICES = list(PLCS) + list(MASTERS) + OPS
 
-# "all" = every fleet node (OT devices + sensor); "containers" additionally
-# counts the ot-switch, i.e. everything `clab dep` starts (the `just up` count).
+# Per network namespace: nothing except ot-fw may forward IPv4 packets.
+NO_FORWARD = "echo 0 > /proc/sys/net/ipv4/ip_forward"
+ENABLE_FORWARD = "echo 1 > /proc/sys/net/ipv4/ip_forward"
+
+# "all" = fleet nodes (OT devices + sensor); "containers" additionally counts
+# the switch and firewall, i.e. everything `clab dep` starts.
 KINDS = {"plc": list(PLCS), "master": list(MASTERS), "op": OPS,
          "sensor": [SENSOR],
-         "all": list(PLCS) + list(MASTERS) + OPS + [SENSOR],
-         "containers": list(PLCS) + list(MASTERS) + OPS + [SENSOR, OT_SWITCH]}
+         "all": OT_DEVICES + [SENSOR],
+         "containers": OT_DEVICES + [SENSOR, OT_SWITCH, OT_FW]}
+
+
+def node_zone(name: str) -> str:
+    """Return the OT zone containing an endpoint (not ot-fw, which spans all)."""
+    if name in PLCS or name in ("hmi-1", "hmi-2"):
+        return "field"
+    if name in ("scada-1", "historian-1"):
+        return "supervisory"
+    if name in OPS:
+        return "operators"
+    raise KeyError(name)
+
+
+def zone_subnet(zone: str) -> str:
+    return f"{ZONES[zone]['prefix']}.0/{OT_MASK}"
 
 
 def ot_ip(node: str) -> str:
-    """Static OT data-plane IP of a PLC/poller/op node (mirrors simulate.py)."""
+    """Static OT data-plane IP of a PLC/poller/op (mirrors simulate.py)."""
+    zone = node_zone(node)
+    prefix = ZONES[zone]["prefix"]
     if node in PLCS:
-        return f"{OT_SUBNET}.{101 + list(PLCS).index(node)}"
+        return f"{prefix}.{101 + list(PLCS).index(node)}"
     if node in MASTERS:
-        return f"{OT_SUBNET}.{11 + list(MASTERS).index(node)}"
+        zone_masters = [n for n in MASTERS if node_zone(n) == zone]
+        return f"{prefix}.{11 + zone_masters.index(node)}"
     if node in OPS:
-        return f"{OT_SUBNET}.{31 + OPS.index(node)}"
+        return f"{prefix}.{31 + OPS.index(node)}"
     raise KeyError(node)
 
 
+def route_cmds(name: str) -> list[str]:
+    """Routes to other OT zones only; never shadow the eth0 mgmt default."""
+    own = node_zone(name)
+    return [
+        f"ip route add {zone_subnet(zone)} via {ZONES[own]['fw_ip']} dev eth1"
+        for zone in ZONES if zone != own
+    ]
+
+
 def ot_node_cmd(name: str) -> str:
-    """Exec-line prefix shared by every OT device (PLC/poller/op): bring up
-    eth1 on the OT data plane and switch off IPv4 forwarding, so the
-    dual-homed node cannot route between the mgmt network and the OT plane."""
-    return f"ip addr add {ot_ip(name)}/{OT_MASK} dev eth1 && {NO_FORWARD}"
+    """Bring up an OT endpoint, disable forwarding, and install zone routes."""
+    parts = [f"ip addr add {ot_ip(name)}/{OT_MASK} dev eth1",
+             "ip link set eth1 up", NO_FORWARD, *route_cmds(name)]
+    return " && ".join(parts)
+
+
+def trusted_masters(plc: str) -> list[str]:
+    return [name for name, m in MASTERS.items() if plc in m["targets"]]
+
+
+def plc_trusted_ips(plc: str) -> list[str]:
+    return [ot_ip(name) for name in trusted_masters(plc) + OPS]
+
+
+def plc_writer_ips() -> list[str]:
+    return [ot_ip(name) for name in OPS]
 
 
 def server_cmd(name: str) -> str:
-    """Full server.py command line for one PLC (the YAML exec line runs it).
-    The slave binds to the PLC's OT address only: Modbus never leaves the OT
-    plane, so the mgmt network cannot reach a PLC behind the SPAN's back."""
+    """Auto-start one PLC with its process and device-level security policy."""
     p = PLCS[name]
     return (
         f"{ot_node_cmd(name)} && "
         f"python3 /opt/modbus/server.py --name {name} --bind {ot_ip(name)}"
+        f" --trusted {','.join(plc_trusted_ips(name))}"
+        f" --writers {','.join(plc_writer_ips())}"
         f" --ambient {p['ambient']} --sp {p['sp']}"
         f" --heat-gain {p['heat_gain']:g} --loss {p['loss']:g}"
         f" --hysteresis {p['hysteresis']} --noise {p['noise']}"
@@ -110,50 +154,120 @@ def server_cmd(name: str) -> str:
     )
 
 
+def switch_port_vlans() -> list[tuple[int, int]]:
+    """Access-port PVIDs: 16 endpoints, then ot-fw's three zone interfaces."""
+    ports = [(1 + i, ZONES[node_zone(name)]["vlan"])
+             for i, name in enumerate(OT_DEVICES)]
+    ports += [(1 + len(OT_DEVICES) + i, zone["vlan"])
+              for i, zone in enumerate(ZONES.values())]
+    return ports
+
+
+def sensor_switch_port() -> int:
+    # The port immediately after the 16 endpoints + 3 firewall access ports.
+    return len(OT_DEVICES) + len(ZONES) + 1
+
+
 def switch_setup_cmd() -> str:
-    """Bridge + SPAN setup the ot-switch runs at deploy (topology exec).
+    """Configure VLAN access ports and endpoint-only ingress SPAN on ot-switch.
 
-    Ports eth1..eth16 = OT devices (PLC/poller/op); eth18 = sensor tap, NOT
-    bridged (a pure mirror destination; the sensor holds no OT IP).
-    SPAN = a clsact ingress mirror on EVERY OT port: each frame a device sends
-    into the switch is duplicated to the sensor port, so Zeek sees both
-    directions of every conversation. (A mirror on br0's egress does NOT work:
-    forwarded frames never traverse the bridge device's own egress qdisc.)
-
-    The switch never routes either (ip_forward off): mgmt and the OT plane
-    stay separate L3 domains on it, like a real OT access switch.
-
-    NOTE: no ": " may appear in this string — containerlab parses the exec
-    line as a plain YAML scalar.
+    eth1..eth16 are endpoints, eth17..eth19 are ot-fw access ports, and eth20
+    is the unbridged sensor mirror destination. Mirroring only endpoint ingress
+    preserves each Modbus request/response exactly once: forwarded copies on
+    ot-fw's ports are deliberately not mirrored. There must be no ": " in this
+    plain-YAML exec string.
     """
-    ot_ports = " ".join(f"eth{1 + i}" for i in range(len(list(PLCS) + list(MASTERS) + OPS)))
+    ports = switch_port_vlans()
+    ot_ports = " ".join(f"eth{port}" for port, _vlan in ports[:len(OT_DEVICES)])
+    bridge_ports = " ".join(f"eth{port}" for port, _vlan in ports)
+    # Expand port/vlan pairs in Python: containerlab's YAML parser rejects
+    # shell ${...} parameter expansion inside these exec scalars.
+    vlan_cmds = " && ".join(
+        f"bridge vlan add dev eth{port} vid {vlan} pvid untagged && "
+        f"bridge vlan del dev eth{port} vid 1" for port, vlan in ports)
     return (
-        "ip link add br0 type bridge && "
-        f"for p in {ot_ports}; do ip link set $p master br0; done && "
-        "ip link set br0 up && "
+        "set -e; ip link add br0 type bridge && "
+        "ip link set dev br0 type bridge vlan_filtering 1 && "
+        f"for p in {bridge_ports}; do ip link set $p master br0; ip link set $p up; done && "
+        f"ip link set br0 up && {vlan_cmds} && "
         f"for p in {ot_ports}; do tc qdisc add dev $p clsact && "
-        "tc filter add dev $p ingress pref 1 matchall "
-        "action mirred egress mirror dev eth18; done && "
-        f"{NO_FORWARD} && "
-        "echo ot-switch-bridge-up-SPAN-to-sensor-active"
+        f"tc filter add dev $p ingress pref 1 matchall action mirred egress mirror dev eth{sensor_switch_port()}; "
+        f"done && {NO_FORWARD} && echo ot-switch-VLANs-and-endpoint-SPAN-active"
     )
+
+
+def firewall_cmd() -> str:
+    """Address ot-fw's three access interfaces and load the generated rules."""
+    parts = []
+    for zone in ZONES.values():
+        parts += [f"ip addr add {zone['fw_ip']}/{OT_MASK} dev {zone['fw_interface']}",
+                  f"ip link set {zone['fw_interface']} up"]
+    parts += [ENABLE_FORWARD, "nft -f /opt/fw/nftables.conf"]
+    return " && ".join(parts)
+
+
+def firewall_allows() -> list[dict[str, str]]:
+    """The complete Modbus L4 allow matrix, derived only from fleet policy.
+
+    Intra-field HMI rules are included to make the generated file a literal
+    traffic matrix, although those flows are switched and never reach ot-fw.
+    """
+    pairs = [(master, plc) for master, m in MASTERS.items() for plc in m["targets"]]
+    pairs += [(op, plc) for op in OPS for plc in PLCS]
+    return [
+        {"src_name": src, "dst_name": dst,
+         "src": ot_ip(src), "dst": ot_ip(dst),
+         "iif": ZONES[node_zone(src)]["fw_interface"],
+         "oif": ZONES[node_zone(dst)]["fw_interface"]}
+        for src, dst in pairs
+    ]
+
+
+def emit_nftables() -> str:
+    """Render a stateful, default-deny inter-zone policy with no NAT."""
+    lines = [
+        "# GENERATED by gen_topology.py — edit the generator, then `just topology`.",
+        "# Allowed Modbus flows are exactly MASTERS.targets plus OPS -> all PLCS.",
+        "# Same-zone rules document policy but are enforced at each PLC, not here.",
+        "flush ruleset",
+        "",
+        "table inet ot_zones {",
+        "  chain forward {",
+        "    type filter hook forward priority 0; policy drop;",
+        "    ct state established,related accept",
+    ]
+    for rule in firewall_allows():
+        lines.append(
+            f"    # {rule['src_name']} -> {rule['dst_name']}\n"
+            f"    iifname \"{rule['iif']}\" oifname \"{rule['oif']}\" "
+            f"ip saddr {rule['src']} ip daddr {rule['dst']} "
+            "tcp dport 502 ct state new accept"
+        )
+    ot_ifs = ", ".join(f'"{z["fw_interface"]}"' for z in ZONES.values())
+    lines += [
+        "    # Diagnostic echo between OT zones; management is never an OT interface.",
+        f"    iifname {{ {ot_ifs} }} oifname {{ {ot_ifs} }} ip protocol icmp icmp type echo-request accept",
+        "    # Count and log every denied inter-zone packet; default remains deny.",
+        "    counter log prefix \"OT_FW_DROP \" drop",
+        "  }",
+        "}",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 def emit_yaml() -> str:
     lines = [
         "# GENERATED by gen_topology.py — edit the generator, then `just topology`.",
-        "# Fleet: 10 PLCs (individual process profiles) + 4 pollers (HMI/HMI/SCADA/",
-        "# historian) + 2 operator consoles = 16 OT devices, all dual-homed: eth0",
-        "# mgmt (SSH/just) + eth1 OT data plane through ot-switch. ot-switch SPANs",
-        "# every OT port's ingress to the passive Zeek sensor (no sensor OT IP).",
-        "# PLCs serve Modbus on their OT address only and nothing forwards between",
-        "# mgmt and the OT plane, so the SPAN sees every Modbus byte.",
-        "# Deploying also starts every PLC sim (exec lines); the sensor's Zeek runs",
-        "# from its image CMD. Pollers start via `just run`.",
+        "# 16 OT devices in field/supervisory/operator VLANs, plus ot-switch,",
+        "# stateful ot-fw, and a passive Zeek sensor = 19 containers. eth0 is the",
+        "# pinned management network; eth1 (eth1-3 on ot-fw) is the OT data plane.",
+        "# ot-switch mirrors endpoint ingress only, so routed traffic is seen once.",
+        "# PLCs bind their OT address and enforce trusted masters + op-only writes.",
+        "# ot-fw has no NAT and is the only container with IPv4 forwarding enabled.",
         "name: ot-anom",
         "",
-        "# Pinned subnet so the lab doesn't collide with other docker networks on",
-        "# this host (the containerlab default 172.20.20.0/24 overlapped one).",
+        "# Pinned subnet so the lab doesn't collide with other docker networks.",
         "mgmt:",
         "  network: ot-anom-mgmt",
         "  ipv4-subnet: 172.27.100.0/24",
@@ -164,7 +278,7 @@ def emit_yaml() -> str:
     ]
     for name in PLCS:
         lines += [
-            f"    # PLC with its own process profile (generator: PLCS['{name}'])",
+            f"    # field-zone PLC (generator: PLCS['{name}'])",
             f"    {name}:",
             "      kind: linux",
             f"      image: {IMAGE}",
@@ -177,8 +291,8 @@ def emit_yaml() -> str:
         role = "site SCADA" if name.startswith("scada") else (
             "historian" if name.startswith("historian") else "HMI")
         lines += [
-            f"    # {role} poller: every {m['interval']:g}s over {len(m['targets'])} PLCs"
-            f" (generator: MASTERS['{name}'])",
+            f"    # {node_zone(name)}-zone {role}: every {m['interval']:g}s over "
+            f"{len(m['targets'])} PLCs (generator: MASTERS['{name}'])",
             f"    {name}:",
             "      kind: linux",
             f"      image: {IMAGE}",
@@ -189,7 +303,7 @@ def emit_yaml() -> str:
         ]
     for name in OPS:
         lines += [
-            f"    # operator console (op.py on demand, `just sp`)",
+            "    # operators-zone console (op.py on demand, `just sp`)",
             f"    {name}:",
             "      kind: linux",
             f"      image: {IMAGE}",
@@ -198,22 +312,24 @@ def emit_yaml() -> str:
             "      exec:",
             f'        - sh -c "{ot_node_cmd(name)}"',
         ]
-    # OT data-plane switch: bridge + static mirror towards the sensor port.
-    # The topology exec configures the bridge and mirrors at deploy.
     lines += [
-        "    # OT data-plane switch: L2 bridge for all eth1 links; tc mirred",
-        "    # mirrors every OT port's ingress to the sensor port (SPAN). See",
-        "    # switch_setup_cmd() in the generator.",
+        "    # Managed L2 switch: one access VLAN per zone. Endpoint-only ingress",
+        "    # SPAN sends each request/response to the sensor exactly once.",
         f"    {OT_SWITCH}:",
         "      kind: linux",
         f"      image: {IMAGE}",
         "      exec:",
         f'        - sh -c "{switch_setup_cmd()}"',
-    ]
-    lines += [
-        "    # passive Zeek sensor: icsnpp-modbus dissection of the SPAN'd OT",
-        "    # traffic; no IP on the OT plane (eth1 stays addressless) and no",
-        "    # forwarding either. Logs to /var/log/zeek (host bind: data/sensor-logs).",
+        "    # The sole inter-zone router: stateful nftables, explicit Modbus",
+        "    # allows, default deny, no NAT. Rules are generated in fw/nftables.conf.",
+        f"    {OT_FW}:",
+        "      kind: linux",
+        f"      image: {IMAGE}",
+        "      binds:",
+        "        - ./fw:/opt/fw:ro",
+        "      exec:",
+        f'        - sh -c "{firewall_cmd()}"',
+        "    # Passive Zeek sensor: no OT IP; eth1 is a pure mirror destination.",
         f"    {SENSOR}:",
         "      kind: linux",
         f"      image: {SENSOR_IMAGE}",
@@ -221,15 +337,13 @@ def emit_yaml() -> str:
         "        - ./data/sensor-logs:/var/log/zeek",
         "      exec:",
         f'        - sh -c "{NO_FORWARD}"',
+        "  links:",
     ]
-    lines += ["  links:"]
-    # every OT device: eth1 into the switch
-    for name in list(PLCS) + list(MASTERS) + OPS:
-        port = 1 + (list(PLCS) + list(MASTERS) + OPS).index(name)
-        lines += [f'    - endpoints: ["{OT_SWITCH}:eth{port}", "{name}:eth1"]']
-    # sensor: its own port (highest)
-    sensor_port = 1 + len(list(PLCS) + list(MASTERS) + OPS) + 1
-    lines += [f'    - endpoints: ["{OT_SWITCH}:eth{sensor_port}", "{SENSOR}:eth1"]']
+    for i, name in enumerate(OT_DEVICES, start=1):
+        lines += [f'    - endpoints: ["{OT_SWITCH}:eth{i}", "{name}:eth1"]']
+    for i, zone in enumerate(ZONES.values(), start=1 + len(OT_DEVICES)):
+        lines += [f'    - endpoints: ["{OT_SWITCH}:eth{i}", "{OT_FW}:{zone["fw_interface"]}"]']
+    lines += [f'    - endpoints: ["{OT_SWITCH}:eth{sensor_switch_port()}", "{SENSOR}:eth1"]']
     return "\n".join(lines) + "\n"
 
 
@@ -247,49 +361,120 @@ def selftest() -> int:
         check(all(t in PLCS for t in m["targets"]),
               f"{mname} targets all exist ({len(m['targets'])} PLCs)")
     check(len(KINDS["plc"]) + len(KINDS["master"]) + len(KINDS["op"])
-          + len(KINDS["sensor"]) == total,
-          "node kinds partition the fleet")
+          + len(KINDS["sensor"]) == total, "node kinds partition the fleet")
     for pname, p in PLCS.items():
         max_pv = p["ambient"] + p["heat_gain"] / p["loss"]
         check(max_pv > p["sp"] + p["hysteresis"] + 3,
-              f"{pname} can reach setpoint (max PV {max_pv:.0f} > SP+hyst+noise {p['sp'] + p['hysteresis'] + 3})")
+              f"{pname} can reach setpoint (max PV {max_pv:.0f})")
     covered = {t for m in MASTERS.values() for t in m["targets"]}
     check(covered == set(PLCS), "every PLC is polled by at least one poller")
-    # OT data-plane sanity: unique IPs, sensor not addressed, links coherent
-    ot_nodes = list(PLCS) + list(MASTERS) + OPS
-    ips = [ot_ip(n) for n in ot_nodes]
-    check(len(set(ips)) == len(ips), f"OT data-plane IPs unique ({len(ips)} nodes)")
-    check(all(ip.startswith(OT_SUBNET + ".") for ip in ips),
-          "OT IPs on the OT subnet")
+
+    # Addressing mirrors the offline simulator exactly.
+    import simulate
+    ips = [ot_ip(n) for n in OT_DEVICES]
+    check(len(set(ips)) == len(ips), f"OT data-plane IPs unique ({len(ips)} endpoints)")
+    check(all(ot_ip(n).startswith(ZONES[node_zone(n)]["prefix"] + ".") for n in OT_DEVICES),
+          "every endpoint address belongs to its zone")
+    check({n: ot_ip(n) for n in MASTERS} == simulate.MASTER_IPS
+          and {n: ot_ip(n) for n in PLCS} == simulate.PLC_IPS
+          and ot_ip("op-1") == simulate.OP_IP and OT_SUBNET == simulate.SUBNET,
+          "simulate.py SUBNET/MASTER_IPS/PLC_IPS/OP_IP mirror the generator")
+    check(ot_ip("scada-1") == "172.31.101.11"
+          and ot_ip("historian-1") == "172.31.101.12"
+          and ot_ip("op-1") == "172.31.102.31"
+          and ot_ip("op-2") == "172.31.102.32",
+          "supervisory and operator re-addressing is stable")
+
+    # Every endpoint has exactly the routes to the other zones via its local GW.
+    for name in OT_DEVICES:
+        own = node_zone(name)
+        expected = [zone_subnet(z) for z in ZONES if z != own]
+        cmds = route_cmds(name)
+        check(len(cmds) == 2
+              and all(any(zone_subnet(z) in c and f"via {ZONES[own]['fw_ip']}" in c
+                          for c in cmds) for z in ZONES if z != own)
+              and all(not any(zone_subnet(z) in c for c in cmds) for z in [own])
+              and all("default" not in c for c in cmds),
+              f"{name} routes only {', '.join(expected)} via {ZONES[own]['fw_ip']}")
+
+    # VLAN assignment and SPAN scope on every switch port.
+    expected_ports = [(i, ZONES[node_zone(n)]["vlan"])
+                      for i, n in enumerate(OT_DEVICES, start=1)]
+    expected_ports += [(17, 100), (18, 101), (19, 102)]
+    sw_cmd = switch_setup_cmd()
+    check(switch_port_vlans() == expected_ports and sensor_switch_port() == 20,
+          "VLAN per endpoint/firewall port; sensor is eth20")
+    check("vlan_filtering 1" in sw_cmd
+          and all(f"bridge vlan add dev eth{port} vid {vlan} pvid untagged" in sw_cmd
+                  and f"bridge vlan del dev eth{port} vid 1" in sw_cmd
+                  for port, vlan in expected_ports)
+          and "${" not in sw_cmd,
+          "switch enables VLAN filtering, sets access PVIDs, drops default vid 1")
+    mirror_match = re.search(r"for p in (eth1(?: eth\d+)+); do tc qdisc", sw_cmd)
+    mirrored = mirror_match.group(1).split() if mirror_match else []
+    check(mirrored == [f"eth{i}" for i in range(1, 17)]
+          and not {"eth17", "eth18", "eth19"} & set(mirrored),
+          "SPAN mirrors all 16 endpoint ports and no firewall port")
+    check(f"egress mirror dev eth{sensor_switch_port()}" in sw_cmd
+          and f"ip link set eth{sensor_switch_port()} master" not in sw_cmd,
+          "sensor port is a mirror destination, not a bridge port")
+
+    # Parse back the generated Modbus allow lines: no missing or extra flows.
+    nft = emit_nftables()
+    pattern = re.compile(
+        r'^    iifname "(eth\d)" oifname "(eth\d)" ip saddr (\S+) ip daddr (\S+) '
+        r'tcp dport 502 ct state new accept$', re.MULTILINE)
+    actual = [(m.group(1), m.group(2), m.group(3), m.group(4))
+              for m in pattern.finditer(nft)]
+    expected = [(r["iif"], r["oif"], r["src"], r["dst"]) for r in firewall_allows()]
+    expected_pairs = {(m, p) for m, cfg in MASTERS.items() for p in cfg["targets"]}
+    expected_pairs |= {(op, p) for op in OPS for p in PLCS}
+    check(actual == expected and len(actual) == len(set(actual)) == 50,
+          "nftables contains each master->target and op->PLC allow exactly once (50)")
+    check({(r["src_name"], r["dst_name"]) for r in firewall_allows()} == expected_pairs,
+          "firewall rule matrix equals MASTERS/PLCS/OPS, with nothing else allowed")
+    check("ct state established,related accept" in nft
+          and "policy drop" in nft and "OT_FW_DROP " in nft
+          and "counter log prefix" in nft and "icmp type echo-request accept" in nft,
+          "firewall is stateful, default-deny, diagnostic, counted and logged")
+    check(" nat " not in nft and "masquerade" not in nft and "dnat" not in nft,
+          "firewall preserves inter-zone IP addresses (no NAT)")
+
+    # Device trust and writer flags are likewise derived from the fleet matrix.
+    for plc in PLCS:
+        cmd = server_cmd(plc)
+        trusted = re.search(r" --trusted ([^ ]+)", cmd)
+        writers = re.search(r" --writers ([^ ]+)", cmd)
+        check(trusted is not None and trusted.group(1).split(",") == plc_trusted_ips(plc)
+              and writers is not None and writers.group(1).split(",") == plc_writer_ips()
+              and set(plc_trusted_ips(plc)) == {ot_ip(m) for m in trusted_masters(plc)} | set(plc_writer_ips()),
+              f"{plc} trust list = its masters + ops; writers = ops")
+
     yaml = emit_yaml()
-    n_links = yaml.count("    - endpoints:")
-    check(n_links == len(ot_nodes) + 1,
-          f"topology wires {len(ot_nodes)} OT devices + sensor via {n_links} links")
-    check(f"{SENSOR}:eth1" in yaml, "sensor hangs off the OT switch (eth1)")
-    check(ot_ip("plc-01").startswith(OT_SUBNET) and ot_ip("plc-01").endswith("101"),
-          "OT IPs match simulate.py's numbering")
-    # mgmt stays management-only: Modbus is served on the OT address and no
-    # dual-homed node (nor the switch) routes between its two interfaces
-    check(all(f"--bind {ot_ip(p)}" in server_cmd(p) for p in PLCS),
-          "every PLC serves Modbus on its OT data-plane IP only")
-    check("0.0.0.0" not in yaml, "no exec line listens on all interfaces")
-    ot_execs = [server_cmd(p) for p in PLCS] + [ot_node_cmd(n) for n in list(MASTERS) + OPS]
-    check(all(NO_FORWARD in c for c in ot_execs),
-          f"ip_forward off in every OT device exec line ({len(ot_execs)})")
-    check(yaml.count(NO_FORWARD) == len(KINDS["containers"]),
-          f"ip_forward off in all {len(KINDS['containers'])} containers (OT devices, switch, sensor)")
-    check(len(KINDS["containers"]) == total + 1 and OT_SWITCH in KINDS["containers"]
-          and OT_SWITCH not in KINDS["all"],
-          f"{len(KINDS['containers'])} containers = {total} nodes + {OT_SWITCH}")
-    print(f"fleet: {len(PLCS)} PLCs + {len(MASTERS)} pollers + {len(OPS)} op consoles "
-          f"+ 1 sensor = {total} nodes (OT plane {OT_SUBNET}.0/24); "
-          f"{len(KINDS['containers'])} containers incl. {OT_SWITCH}")
+    check(yaml.count("    - endpoints:") == len(OT_DEVICES) + len(ZONES) + 1,
+          "topology wires 16 endpoints + 3 ot-fw interfaces + sensor (20 links)")
+    check(all(f"--bind {ot_ip(p)}" in server_cmd(p) for p in PLCS)
+          and "0.0.0.0" not in yaml, "every PLC serves Modbus on its OT address only")
+    check(yaml.count(NO_FORWARD) == len(KINDS["containers"]) - 1
+          and yaml.count(ENABLE_FORWARD) == 1 and ENABLE_FORWARD in firewall_cmd(),
+          f"ip_forward off everywhere except {OT_FW}")
+    check(len(KINDS["containers"]) == total + 2 == 19
+          and {OT_SWITCH, OT_FW} <= set(KINDS["containers"]),
+          "19 containers = 17 fleet nodes + ot-switch + ot-fw")
+    exec_lines = [line for line in yaml.splitlines() if line.strip().startswith("- sh -c")]
+    check(all('": "' not in line and ': "' not in line.split('- sh -c ', 1)[1] for line in exec_lines),
+          "containerlab exec scalars contain no YAML-breaking colon-space")
+    print(f"fleet: 10 PLCs + 4 pollers + 2 op consoles + sensor = {total} nodes; "
+          f"19 containers incl. {OT_SWITCH} + {OT_FW}; zones="
+          + ",".join(f"{z}:{zone_subnet(z)}" for z in ZONES))
     return 0 if ok else 1
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="ot-anom fleet generator (see module docstring)")
+    ap = argparse.ArgumentParser(description="ot-anom fleet/topology/policy generator")
     ap.add_argument("--out", metavar="FILE", help="write clab YAML here")
+    ap.add_argument("--fw-out", metavar="FILE",
+                    help="write nftables rules here (default: fw/nftables.conf beside --out)")
     ap.add_argument("--names", choices=KINDS, help="print node names of a kind")
     ap.add_argument("--masters", action="store_true",
                     help="print name|interval|targets lines (justfile poller loops)")
@@ -304,8 +489,12 @@ def main() -> None:
         if args.masters:
             print(f"{name}|{m['interval']:g}|{','.join(m['targets'])}")
     if args.out:
-        Path(args.out).write_text(emit_yaml())
-        print(f"wrote {args.out}")
+        out = Path(args.out)
+        out.write_text(emit_yaml())
+        fw_out = Path(args.fw_out) if args.fw_out else out.parent / "fw" / "nftables.conf"
+        fw_out.parent.mkdir(parents=True, exist_ok=True)
+        fw_out.write_text(emit_nftables())
+        print(f"wrote {out} and {fw_out}")
 
 
 if __name__ == "__main__":
