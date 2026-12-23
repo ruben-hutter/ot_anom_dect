@@ -19,7 +19,12 @@ just down              # tear down
 
 `just hello` is a fleet smoke test (write + read-back on every PLC),
 `just sp 300 plc-07` simulates an operator setpoint change, and `just capture`
-produces pcaps of the poll traffic in `lab/data/` (per-PLC + merged fleet view).
+produces mixed OT pcaps in `lab/data/` (Modbus plus NTP, SNMP, syslog and ICMP
+chatter; per-PLC + merged fleet view). Background chatter is low-volume and
+fixed-period (site NTP on `scada-1`, SNMPv2c agents on `ot-switch`/`ot-fw`,
+syslog collector on `scada-1`, ICMP reachability from `scada-1`); the
+simulator and detectors stay Modbus-only, so it does not change the feature
+space or detection results.
 The **offline data pipeline needs no lab at all**: `cd lab && just benchmark`
 simulates a continuous 24 h fleet timeline with realistic incidents, runs all
 three detectors on the identical split, and regenerates `reports/benchmark.md`.
@@ -30,12 +35,15 @@ Details: [`lab/README.md`](lab/README.md).
 | Path | What it is |
 |---|---|
 | `lab/justfile` | lab, sensor and offline pipeline commands (`up`, `hello`, `run`, `sp`, `policy-check`, `fw-log`, `capture`, `sensor-status`, `sensor-logs`, `train-baseline`, `detect`, `inject-flood`, `inbox`, `down`, `topology`, `simulate`, `featurize*`, `benchmark`, `check`) |
-| `lab/gen_topology.py` | fleet, zones, routes and policy definitions (single source of truth): emits the containerlab topology, generated nftables traffic matrix, and node facts |
+| `lab/gen_topology.py` | fleet, zones, routes and policy definitions (single source of truth): emits the containerlab topology, generated nftables traffic matrix (Modbus + NTP rule class), service configs and `switch/setup.sh` |
 | `lab/clab-ot-anom.clab.yml` | generated containerlab topology (16 OT devices, VLAN `ot-switch`, stateful `ot-fw`, `sensor`); edit `gen_topology.py`, run `just topology` |
-| `lab/fw/nftables.conf` | generated default-deny inter-zone firewall policy: each master's targets + both operators to all PLCs, tcp/502 only, no NAT |
-| `lab/policy_check.py` | live full-matrix firewall/PLC/P0 checks + exactly-once inter-zone sensor assertion (`just policy-check`) |
-| `lab/node.Dockerfile` | node image: digest-pinned debian:bookworm-slim + python3-pymodbus + tcpdump + iproute2 + nftables → `ot-anom-node:latest` |
-| `lab/sensor.Dockerfile` | sensor image: `zeek/zeek` + vendored `cisagov/icsnpp-modbus` scripts, JSON logs, sniffing the SPAN port → `ot-anom-sensor:latest` |
+| `lab/fw/nftables.conf` | generated default-deny inter-zone firewall policy: each master's targets + both operators to all PLCs tcp/502, every OT node → `scada-1` udp/123 NTP, diagnostic ICMP echo, NFLOG-logged drops, no NAT |
+| `lab/fw/*.conf` | generated daemon configs: chrony NTP server allow list, snmpd agents on switch SVI/`ot-fw`, syslog collector target/NFLOG group |
+| `lab/switch/setup.sh` | generated `ot-switch` setup: VLAN bridge `br0`, SVI `br0.101` (`172.31.101.2`), endpoint-ingress + infra-IP-egress SPAN, switch background services |
+| `lab/services/` | background OT chatter scripts bind-mounted into the nodes: query-only NTP client/server, SNMPv2c agent/poller, syslog collector/clients, ICMP monitor |
+| `lab/policy_check.py` | live full-matrix firewall/PLC/P0 checks, NTP/SNMP/syslog checks + exactly-once inter-zone sensor assertion (`just policy-check`) |
+| `lab/node.Dockerfile` | node image: digest-pinned debian:bookworm-slim + python3-pymodbus + tcpdump + iproute2 + iputils-ping + nftables + chrony + snmpd/snmp → `ot-anom-node:latest` |
+| `lab/sensor.Dockerfile` | sensor image: `zeek/zeek` + vendored `cisagov/icsnpp-modbus` scripts + conn/ntp/snmp/syslog analyzers, JSON logs, sniffing the SPAN port → `ot-anom-sensor:latest` |
 | `lab/icsnpp/` | vendored icsnpp-modbus Zeek scripts (`modbus_detailed.log` etc.; see `PROVENANCE.md`) |
 | `lab/modbus/` | pymodbus scripts bind-mounted into the nodes: `server.py` (PLC + process sim), `master.py` (scan-loop poller), `op.py` (setpoint write) |
 | `lab/simulate.py` | **offline** continuous fleet-shaped traffic simulator → `events.jsonl` (normal + 6 anomaly scenarios, deterministic per `--seed`) |

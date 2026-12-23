@@ -1,5 +1,6 @@
 # ot-anom lab node image: debian + pymodbus (PLC/poller scripts) + tcpdump
-# (capture) + iproute2/iputils-ping + nftables (VLAN switch, ot-fw, diagnostics).
+# (capture) + iproute2/iputils-ping + nftables (VLAN switch, ot-fw, diagnostics)
+# + chrony (site NTP server) + net-snmp snmpd/snmpget (SNMPv2c agents/NMS).
 # Baked once so `just up` doesn't apt-get-install in every node —
 # the README's "bake an image when the lab grows" promise.
 # Build: cd lab && just node-build
@@ -18,7 +19,7 @@ LABEL org.opencontainers.image.title="ot-anom-node" \
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
       python3-pymodbus python3-serial python3-serial-asyncio tcpdump \
-      iproute2 iputils-ping nftables \
+      iproute2 iputils-ping nftables chrony snmpd snmp \
  && rm -rf /var/lib/apt/lists/*
 
 # Runs as root on purpose: every lab recipe (`just capture`'s tcpdump needs

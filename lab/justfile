@@ -12,6 +12,7 @@ plcs := `python3 gen_topology.py --names plc`
 masters := `python3 gen_topology.py --names master`
 n_containers := `python3 gen_topology.py --names containers | wc -w`   # 16 OT devices + ot-switch + ot-fw + sensor
 sensor := 'clab-ot-anom-sensor'
+sensor_log_dir := 'data/sensor-logs'
 sensor_log := 'data/sensor-logs/modbus_detailed.log'
 
 # list available recipes
@@ -80,7 +81,9 @@ policy-check:
 
 # show the generated live nftables rules/counters and recent denied packets
 fw-log:
-    docker exec clab-ot-anom-ot-fw sh -c 'nft list ruleset; echo "--- recent drops ---"; dmesg | grep OT_FW_DROP | tail -20 || true'
+    docker exec clab-ot-anom-ot-fw sh -c 'nft list ruleset'
+    @echo "--- recent drops (scada-1 syslog) ---"
+    @docker exec clab-ot-anom-scada-1 sh -c 'grep "<164>.*OT_FW_DROP" /var/log/ot-syslog.log 2>/dev/null | tail -20 || true'
 
 # ---- offline data pipeline (host-side scripts, no lab needed) ----
 
@@ -123,10 +126,12 @@ sim-all hours='0.5':
     print(pd.DataFrame({k: f[cols].mean() for k, f in frames.items()}).round(3).to_string())
     EOF
 
-# capture secs of port-502 traffic on ALL PLCs into lab/data/ (per-PLC pcaps
-# in data/capture-<ts>/, merged fleet view in data/capture-<ts>.pcap) and, when
-# the sensor is up, a copy of its Zeek modbus_detailed.log for the same window.
-# Modbus runs on the OT data plane (eth1), not the mgmt network.
+# capture secs of ALL eth1 traffic on every PLC (not just tcp/502) plus the
+# non-Modbus scada-1 OT traffic (SNMP/NTP/syslog/ICMP) into lab/data/ (per-node
+# pcaps in data/capture-<ts>/, merged fleet view in data/capture-<ts>.pcap)
+# and, when the sensor is up, a copy of its Zeek modbus_detailed.log for the
+# same window. featurize-pcap still yields the same Modbus windows because
+# tshark filters `-Y mbtcp`; background chatter is visible in the pcaps.
 capture secs='30':
     #!/bin/sh
     set -e
@@ -134,19 +139,34 @@ capture secs='30':
     dir=data/capture-$ts
     mkdir -p "$dir"
     for plc in {{plcs}}; do
-      docker exec -d "clab-ot-anom-$plc" tcpdump -i eth1 -U -w /tmp/capture.pcap tcp port 502
+      # Remove any previous savefile first: tcpdump drops to the tcpdump user
+      # and cannot reopen an old /tmp file on this kernel (protected_regular).
+      docker exec -d "clab-ot-anom-$plc" sh -c \
+        'rm -f /tmp/capture.pcap; exec tcpdump -i eth1 -U -w /tmp/capture.pcap'
     done
+    # scada-1 adds NTP server, SNMP client, syslog and ICMP traffic that the
+    # PLC-only captures do not see; exclude PLC ICMP/NTP copies (already on
+    # the PLC interfaces) and tcp/502 (already on every PLC) so mergecap
+    # yields one copy of each OT conversation.
+    docker exec -d clab-ot-anom-scada-1 sh -c \
+      'rm -f /tmp/capture.pcap; exec tcpdump -i eth1 -U -w /tmp/capture.pcap "not tcp port 502 and not (net 172.31.100.96/28 and (icmp or udp port 123))"'
     sleep 1
     {{just_executable()}} pollers {{secs}}
+    # Exercise the firewall deny -> NFLOG -> local4.warning syslog path once so
+    # every capture includes syslog traffic (background syslog is event-driven).
+    docker exec clab-ot-anom-op-1 snmpget -v2c -c public -t 1 -r 0 -On \
+      172.31.101.2 1.3.6.1.2.1.1.3.0 >/dev/null 2>&1 || true
     sleep {{secs}}
     sleep 1
     for plc in {{plcs}}; do
       docker exec "clab-ot-anom-$plc" sh -c 'kill $(pidof tcpdump) 2>/dev/null || true'
     done
+    docker exec clab-ot-anom-scada-1 sh -c 'kill $(pidof tcpdump) 2>/dev/null || true'
     sleep 1
     for plc in {{plcs}}; do
       docker cp "clab-ot-anom-$plc:/tmp/capture.pcap" "$dir/$plc.pcap"
     done
+    docker cp clab-ot-anom-scada-1:/tmp/capture.pcap "$dir/scada-1.pcap"
     if [ -f {{sensor_log}} ]; then
       cp {{sensor_log}} "$dir/sensor-modbus_detailed.log"
       echo "sensor log snapshot: $dir/sensor-modbus_detailed.log"
@@ -201,8 +221,18 @@ sensor-status:
     #!/bin/sh
     docker ps --filter name={{sensor}} --format "{{'{{'}}.Names{{'}}'}}: {{'{{'}}.Status{{'}}'}}"
     echo "zeek logs: $(docker exec {{sensor}} sh -c 'ls /var/log/zeek' 2>/dev/null | tr '\n' ' ')"
-    echo "SPAN: $(docker exec clab-ot-anom-ot-switch sh -c 'tc filter show dev eth1 ingress 2>/dev/null | grep -c mirred' 2>/dev/null) mirror filter(s) on eth1, $(docker exec clab-ot-anom-ot-switch sh -c 'bridge link 2>/dev/null | wc -l' 2>/dev/null) bridged ports"
-    [ -f {{sensor_log}} ] && echo "modbus_detailed.log: $(wc -l < {{sensor_log}}) lines, last: $(tail -1 {{sensor_log}} | cut -c1-120)"
+    echo "SPAN: $(docker exec clab-ot-anom-ot-switch sh -c 'for d in /sys/class/net/eth*; do tc filter show dev ${d##*/} ingress 2>/dev/null; done | grep -c mirred' 2>/dev/null) endpoint ingress mirror filter(s), $(docker exec clab-ot-anom-ot-switch sh -c 'for d in /sys/class/net/eth*; do tc filter show dev ${d##*/} egress 2>/dev/null; done | grep -c mirred' 2>/dev/null) infra-IP egress mirror filter(s), $(docker exec clab-ot-anom-ot-switch sh -c 'bridge link 2>/dev/null | wc -l' 2>/dev/null) bridged ports"
+    if [ -f {{sensor_log}} ]; then
+      echo "modbus_detailed.log: $(wc -l < {{sensor_log}}) lines, last: $(tail -1 {{sensor_log}} | cut -c1-120)"
+    fi
+    for f in ntp.log snmp.log syslog.log conn.log; do
+      p="{{sensor_log_dir}}/$f"
+      if [ -f "$p" ]; then
+        echo "$f: $(wc -l < "$p") lines, last: $(tail -1 "$p" | cut -c1-120)"
+      else
+        echo "$f: (not yet)"
+      fi
+    done
     echo "tier2-inbox: $(ls data/tier2-inbox 2>/dev/null | wc -l) incident bundle(s)"
 
 # follow the sensor's live Modbus dissection (Zeek JSON lines)
@@ -281,4 +311,4 @@ benchmark hours-train='12' hours-normal-eval='4' recovery-min='60' seed='42':
 # regenerate the containerlab topology and matching nftables traffic matrix
 topology:
     python3 gen_topology.py --out {{tpl}} --fw-out fw/nftables.conf
-    @echo "regenerated {{tpl}} + fw/nftables.conf — commit both if the fleet changed"
+    @echo "regenerated {{tpl}} + fw/* + switch/setup.sh — commit them if the fleet changed"

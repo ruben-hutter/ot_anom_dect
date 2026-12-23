@@ -15,7 +15,10 @@ FROM zeek/zeek:7.2.1
 # vendored cisagov/icsnpp-modbus scripts (see icsnpp/PROVENANCE.md) — loaded
 # from site/local.zeek, the same place a zkg install would put them.
 COPY icsnpp/ /usr/local/zeek/share/zeek/site/icsnpp/
-RUN printf '\n@load icsnpp\nredef Modbus_Extended::additional_tcp_ports += {502/tcp};\n' \
+# Load icsnpp-modbus plus the background OT chatter analyzers (NTP, SNMP,
+# syslog and conn for UDP/ICMP). icsnpp ignores non-Modbus frames, so
+# modbus_detailed.log keeps its exact shape.
+RUN printf '\n@load icsnpp\nredef Modbus_Extended::additional_tcp_ports += {502/tcp};\n@load base/protocols/conn\n@load base/protocols/ntp\n@load base/protocols/snmp\n@load base/protocols/syslog\n' \
       >> /usr/local/zeek/share/zeek/site/local.zeek
 
 # sensor policy: JSON logs (epoch ts, unset fields omitted), checksum-agnostic

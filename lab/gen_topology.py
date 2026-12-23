@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Fleet definition + topology/policy generator: the lab's source of truth.
 
-Emits clab-ot-anom.clab.yml and fw/nftables.conf, and prints node facts for
-justfile loops. The 19 containers are 16 OT devices, a VLAN-aware ot-switch,
-a stateful ot-fw, and a passive Zeek sensor. OT devices are dual-homed: eth0
-is management-only and eth1 is in one of three OT zones. PLCs bind Modbus to
-their OT address and enforce their trusted-master/write lists; ot-fw permits
-only the generated master->PLC matrix between zones. No node routes between
+Emits clab-ot-anom.clab.yml, fw/nftables.conf, generated service configs in
+fw/, and switch/setup.sh, and prints node facts for justfile loops. The 19
+containers are 16 OT devices, a VLAN-aware ot-switch, a stateful ot-fw, and a
+passive Zeek sensor. OT devices are dual-homed: eth0 is management-only and
+eth1 is in one of three OT zones. PLCs bind Modbus to their OT address and
+enforce their trusted-master/write lists; ot-fw permits only the generated
+master->PLC matrix plus NTP to scada-1 between zones. No node routes between
 management and OT, and no firewall rule performs NAT.
 
-Pollers start on demand; PLC sims, switch configuration, firewall rules, and
-Zeek start at deploy. Never hand-edit either generated output: change this
-file and run `just topology`.
+Pollers start on demand; PLC sims, switch configuration, firewall rules,
+background OT services (NTP, SNMP, syslog, ICMP monitoring), and Zeek start
+at deploy. Never hand-edit any generated output: change this file and run
+`just topology`.
 """
 from __future__ import annotations
 
@@ -24,7 +26,27 @@ IMAGE = "ot-anom-node:latest"
 SENSOR_IMAGE = "ot-anom-sensor:latest"
 TOPOLOGY = Path(__file__).parent / "clab-ot-anom.clab.yml"
 FW_RULES = Path(__file__).parent / "fw" / "nftables.conf"
+SWITCH_SETUP = Path(__file__).parent / "switch" / "setup.sh"
 BINDS = ["./modbus:/opt/modbus:ro", "./gen_topology.py:/opt/gen_topology.py:ro"]
+SERVICE_BIND = "./services:/opt/services:ro"
+FW_BIND = "./fw:/opt/fw:ro"
+
+# --- background OT chatter (NTP, SNMP, syslog, ICMP) -----------------------
+NTP_SERVER = "scada-1"
+NTP_PORT = 123
+SYSLOG_PORT = 514
+SNMP_PORT = 161
+SNMP_COMMUNITY = "public"
+FW_LOG_GROUP = 1  # NFLOG group used by ot-fw's denied-packet log rule
+SWITCH_SVI_IP = "172.31.101.2"
+# Fixed infrastructure MAC addresses give the switch SVI and ot-fw zone ports
+# a deterministic L2 identity (the switch never wants random container MACs).
+INFRA_MACS = {
+    "switch_svi": "02:aa:00:00:00:01",
+    "fw_field": "02:aa:00:00:00:11",
+    "fw_supervisory": "02:aa:00:00:00:12",
+    "fw_operators": "02:aa:00:00:00:13",
+}
 
 # --- PLC process profiles (units: tenths of °C; see modbus/server.py flags) ---
 # Constraint checked by --selftest: ambient + heat_gain/loss (max attainable PV)
@@ -62,6 +84,15 @@ ZONES: dict[str, dict] = {
     "supervisory": dict(vlan=101, prefix="172.31.101", fw_ip="172.31.101.1", fw_interface="eth2"),
     "operators": dict(vlan=102, prefix="172.31.102", fw_ip="172.31.102.1", fw_interface="eth3"),
 }
+# Source IPs of packets the switch/firewall themselves originate. Egress SPAN
+# matches these L3 sources because L2 source-MAC matching would also mirror
+# every inter-zone packet ot-fw forwards (the fw rewrites L2 src to its MAC).
+INFRA_IPS = {
+    "switch_svi": SWITCH_SVI_IP,
+    "fw_field": ZONES["field"]["fw_ip"],
+    "fw_supervisory": ZONES["supervisory"]["fw_ip"],
+    "fw_operators": ZONES["operators"]["fw_ip"],
+}
 OT_SUBNET = ZONES["field"]["prefix"]  # backwards-compatible field/PLC prefix
 OT_MASK = 24
 OT_SWITCH = "ot-switch"
@@ -72,6 +103,10 @@ OT_DEVICES = list(PLCS) + list(MASTERS) + OPS
 # Per network namespace: nothing except ot-fw may forward IPv4 packets.
 NO_FORWARD = "echo 0 > /proc/sys/net/ipv4/ip_forward"
 ENABLE_FORWARD = "echo 1 > /proc/sys/net/ipv4/ip_forward"
+
+# OT data-plane interfaces are IPv4-only: disabling IPv6 per interface prevents
+# link-local router-solicitation chatter without touching eth0's mgmt IPv6.
+NO_OT_IPV6 = "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6"
 
 # "all" = fleet nodes (OT devices + sensor); "containers" additionally counts
 # the switch and firewall, i.e. everything `clab dep` starts.
@@ -121,7 +156,8 @@ def route_cmds(name: str) -> list[str]:
 
 def ot_node_cmd(name: str) -> str:
     """Bring up an OT endpoint, disable forwarding, and install zone routes."""
-    parts = [f"ip addr add {ot_ip(name)}/{OT_MASK} dev eth1",
+    parts = [NO_OT_IPV6,
+             f"ip addr add {ot_ip(name)}/{OT_MASK} dev eth1",
              "ip link set eth1 up", NO_FORWARD, *route_cmds(name)]
     return " && ".join(parts)
 
@@ -138,11 +174,93 @@ def plc_writer_ips() -> list[str]:
     return [ot_ip(name) for name in OPS]
 
 
+# --- generated background service configs ---------------------------------
+
+def ntp_clients() -> dict[str, str]:
+    """Every OT endpoint except the scada-1 server itself, plus switch/fw."""
+    clients = {name: ot_ip(name) for name in OT_DEVICES if name != NTP_SERVER}
+    clients[OT_FW] = ZONES["supervisory"]["fw_ip"]
+    clients[OT_SWITCH] = SWITCH_SVI_IP
+    return clients
+
+
+def ntp_allows() -> list[dict[str, str]]:
+    """Literal NTP traffic matrix: each client -> scada-1 udp/123."""
+    dst = NTP_SERVER
+    dst_zone = node_zone(dst)
+    flows = []
+    for src, src_ip in ntp_clients().items():
+        src_zone = "supervisory" if src in (OT_FW, OT_SWITCH) else node_zone(src)
+        flows.append({
+            "src_name": src, "dst_name": dst,
+            "src": src_ip, "dst": ot_ip(dst),
+            "iif": ZONES[src_zone]["fw_interface"],
+            "oif": ZONES[dst_zone]["fw_interface"],
+        })
+    return flows
+
+
+def service_configs() -> dict[str, str]:
+    """Generated config texts for daemons that reference topology facts."""
+    scada_ip = ot_ip(NTP_SERVER)
+    fw_sup_ip = ZONES["supervisory"]["fw_ip"]
+    allow = "\n".join(f"allow {zone_subnet(zone)}" for zone in ZONES)
+    header = "# GENERATED by gen_topology.py — edit the generator, then `just topology`.\n"
+    chrony = (
+        header
+        + "# scada-1 site time server: local stratum 8, query-only lab clock safety.\n"
+        + f"bindaddress {scada_ip}\n"
+        + f"port {NTP_PORT}\n"
+        + "local stratum 8\n"
+        + allow + "\n"
+        + "driftfile /tmp/chrony.drift\n"
+        + "pidfile /tmp/chronyd.pid\n"
+        + "cmdport 0\n"
+    )
+
+    def snmpd(hostname: str, ip: str) -> str:
+        return (
+            header
+            + f"# {hostname} SNMPv2c agent: OT address only, community {SNMP_COMMUNITY}, RO.\n"
+            + f"agentAddress udp:{ip}:{SNMP_PORT}\n"
+            + f"rocommunity {SNMP_COMMUNITY}\n"
+            + f"sysName {hostname}\n"
+            + "sysLocation ot-lab\n"
+            + "sysContact ot-ops@example.invalid\n"
+        )
+
+    syslog = (
+        header
+        + "# scada-1 OT syslog collector (RFC 3164 over UDP).\n"
+        + f"SYSLOG_SERVER={scada_ip}\n"
+        + f"SYSLOG_PORT={SYSLOG_PORT}\n"
+        + f"FW_LOG_GROUP={FW_LOG_GROUP}\n"
+    )
+    return {
+        "chrony-server.conf": chrony,
+        "snmpd-switch.conf": snmpd(OT_SWITCH, SWITCH_SVI_IP),
+        "snmpd-fw.conf": snmpd(OT_FW, fw_sup_ip),
+        "syslog.conf": syslog,
+    }
+
+
+def start_bg(role: str, args: str, logname: str) -> str:
+    """Run one service via /opt/services/start.sh in the background."""
+    return (f"(sh /opt/services/start.sh {role} {args} "
+            f">/tmp/{logname}.log 2>&1 &)")
+
+
+def endpoint_binds(name: str) -> list[str]:
+    binds = BINDS + [SERVICE_BIND]
+    if name == NTP_SERVER:
+        binds.append(FW_BIND)
+    return binds
+
+
 def server_cmd(name: str) -> str:
     """Auto-start one PLC with its process and device-level security policy."""
     p = PLCS[name]
-    return (
-        f"{ot_node_cmd(name)} && "
+    modbus = (
         f"python3 /opt/modbus/server.py --name {name} --bind {ot_ip(name)}"
         f" --trusted {','.join(plc_trusted_ips(name))}"
         f" --writers {','.join(plc_writer_ips())}"
@@ -150,8 +268,33 @@ def server_cmd(name: str) -> str:
         f" --heat-gain {p['heat_gain']:g} --loss {p['loss']:g}"
         f" --hysteresis {p['hysteresis']} --noise {p['noise']}"
         f" --tick {p['tick']:g} --registers {p['registers']}"
-        " >/tmp/modbus-server.log 2>&1 &"
     )
+    return " && ".join([
+        ot_node_cmd(name),
+        start_bg("ntp-client", f"{ot_ip(NTP_SERVER)} {ot_ip(name)}", "ntp-client"),
+        f"({modbus} >/tmp/modbus-server.log 2>&1 &)",
+        "echo plc-ready",
+    ])
+
+
+def endpoint_cmd(name: str) -> str:
+    """Bring up a poller/operator endpoint and its background OT services."""
+    parts = [ot_node_cmd(name)]
+    if name == NTP_SERVER:
+        fw_sup_ip = ZONES["supervisory"]["fw_ip"]
+        icmp_targets = [ot_ip(p) for p in PLCS] + [SWITCH_SVI_IP, fw_sup_ip]
+        parts += [
+            start_bg("ntp-server", "/opt/fw/chrony-server.conf", "chronyd"),
+            start_bg("syslog-server", "/opt/fw/syslog.conf", "syslog-server"),
+            start_bg("snmp-poller", f"{SWITCH_SVI_IP},{fw_sup_ip}", "snmp-poller"),
+            start_bg("icmp-monitor", f"{ot_ip(name)} {','.join(icmp_targets)}",
+                     "icmp-monitor"),
+        ]
+    else:
+        parts.append(start_bg("ntp-client", f"{ot_ip(NTP_SERVER)} {ot_ip(name)}",
+                              "ntp-client"))
+    parts.append("echo endpoint-ready")
+    return " && ".join(parts)
 
 
 def switch_port_vlans() -> list[tuple[int, int]]:
@@ -168,41 +311,89 @@ def sensor_switch_port() -> int:
     return len(OT_DEVICES) + len(ZONES) + 1
 
 
-def switch_setup_cmd() -> str:
-    """Configure VLAN access ports and endpoint-only ingress SPAN on ot-switch.
+def switch_setup_script() -> str:
+    """Generated /opt/switch/setup.sh: VLANs, SVI, SPAN, and switch services.
 
     eth1..eth16 are endpoints, eth17..eth19 are ot-fw access ports, and eth20
-    is the unbridged sensor mirror destination. Mirroring only endpoint ingress
-    preserves each Modbus request/response exactly once: forwarded copies on
-    ot-fw's ports are deliberately not mirrored. There must be no ": " in this
-    plain-YAML exec string.
+    is the unbridged sensor mirror destination. Endpoint ingress carries each
+    endpoint-consumed/received packet exactly once; endpoint egress mirrors
+    only packets whose IP source is infrastructure-owned (switch SVI + ot-fw's
+    three zone addresses), so switch/fw-originated replies, syslog and NTP are
+    visible without duplicating endpoint or routed endpoint-to-endpoint traffic
+    or mirroring firewall ports.
     """
     ports = switch_port_vlans()
     ot_ports = " ".join(f"eth{port}" for port, _vlan in ports[:len(OT_DEVICES)])
     bridge_ports = " ".join(f"eth{port}" for port, _vlan in ports)
-    # Expand port/vlan pairs in Python: containerlab's YAML parser rejects
-    # shell ${...} parameter expansion inside these exec scalars.
-    vlan_cmds = " && ".join(
-        f"bridge vlan add dev eth{port} vid {vlan} pvid untagged && "
-        f"bridge vlan del dev eth{port} vid 1" for port, vlan in ports)
-    return (
-        "set -e; ip link add br0 type bridge && "
-        "ip link set dev br0 type bridge vlan_filtering 1 && "
-        f"for p in {bridge_ports}; do ip link set $p master br0; ip link set $p up; done && "
-        f"ip link set br0 up && {vlan_cmds} && "
-        f"for p in {ot_ports}; do tc qdisc add dev $p clsact && "
-        f"tc filter add dev $p ingress pref 1 matchall action mirred egress mirror dev eth{sensor_switch_port()}; "
-        f"done && {NO_FORWARD} && echo ot-switch-VLANs-and-endpoint-SPAN-active"
-    )
+    sensor_port = sensor_switch_port()
+    sup_vlan = ZONES["supervisory"]["vlan"]
+    lines = [
+        "#!/bin/sh",
+        "# GENERATED by gen_topology.py — edit the generator, then `just topology`.",
+        "set -e",
+        "ip link add br0 type bridge",
+        f"ip link set dev br0 address {INFRA_MACS['switch_svi']}",
+        "ip link set dev br0 type bridge vlan_filtering 1",
+        f"for p in {bridge_ports}; do ip link set $p master br0; "
+        "echo 1 > /proc/sys/net/ipv6/conf/$p/disable_ipv6; ip link set $p up; done",
+        f"echo 1 > /proc/sys/net/ipv6/conf/eth{sensor_port}/disable_ipv6",
+        "echo 1 > /proc/sys/net/ipv6/conf/br0/disable_ipv6",
+        "ip link set br0 up",
+    ]
+    for port, vlan in ports:
+        lines += [
+            f"bridge vlan add dev eth{port} vid {vlan} pvid untagged",
+            f"bridge vlan del dev eth{port} vid 1",
+        ]
+    lines += [
+        f"bridge vlan add dev br0 vid {sup_vlan} self",
+        f"ip link add link br0 name br0.{sup_vlan} type vlan id {sup_vlan}",
+        f"ip link set dev br0.{sup_vlan} address {INFRA_MACS['switch_svi']}",
+        f"ip addr add {SWITCH_SVI_IP}/{OT_MASK} dev br0.{sup_vlan}",
+        f"echo 1 > /proc/sys/net/ipv6/conf/br0.{sup_vlan}/disable_ipv6",
+        f"ip link set br0.{sup_vlan} up",
+        f"for p in {ot_ports}; do",
+        "  tc qdisc add dev $p clsact",
+        f"  tc filter add dev $p ingress pref 1 matchall "
+        f"action mirred egress mirror dev eth{sensor_port}",
+    ]
+    pref = 1
+    for src_ip in INFRA_IPS.values():
+        lines.append(
+            f"  tc filter add dev $p egress pref {pref} protocol ip flower src_ip {src_ip} "
+            f"action mirred egress mirror dev eth{sensor_port}")
+        pref += 1
+    lines += [
+        "done",
+        NO_FORWARD,
+        start_bg("ntp-client", f"{ot_ip(NTP_SERVER)} {SWITCH_SVI_IP}", "ntp-client"),
+        start_bg("snmp-agent", "/opt/fw/snmpd-switch.conf", "snmpd"),
+        start_bg("syslog-client", f"switch {SWITCH_SVI_IP} {OT_SWITCH} /opt/fw/syslog.conf",
+                 "syslog-client"),
+        "echo ot-switch-VLANs-and-endpoint-SPAN-active",
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def firewall_cmd() -> str:
     """Address ot-fw's three access interfaces and load the generated rules."""
     parts = []
-    for zone in ZONES.values():
-        parts += [f"ip addr add {zone['fw_ip']}/{OT_MASK} dev {zone['fw_interface']}",
-                  f"ip link set {zone['fw_interface']} up"]
-    parts += [ENABLE_FORWARD, "nft -f /opt/fw/nftables.conf"]
+    for zone_key, zone in ZONES.items():
+        iface = zone["fw_interface"]
+        parts += [f"ip link set {iface} address {INFRA_MACS[f'fw_{zone_key}']}",
+                  f"echo 1 > /proc/sys/net/ipv6/conf/{iface}/disable_ipv6",
+                  f"ip addr add {zone['fw_ip']}/{OT_MASK} dev {iface}",
+                  f"ip link set {iface} up"]
+    fw_sup_ip = ZONES["supervisory"]["fw_ip"]
+    parts += [
+        ENABLE_FORWARD,
+        "nft -f /opt/fw/nftables.conf",
+        start_bg("ntp-client", f"{ot_ip(NTP_SERVER)} {fw_sup_ip}", "ntp-client"),
+        start_bg("snmp-agent", "/opt/fw/snmpd-fw.conf", "snmpd"),
+        start_bg("syslog-client", f"firewall {fw_sup_ip} {OT_FW} /opt/fw/syslog.conf",
+                 "syslog-client"),
+        "echo ot-fw-ready",
+    ]
     return " && ".join(parts)
 
 
@@ -229,6 +420,7 @@ def emit_nftables() -> str:
         "# GENERATED by gen_topology.py — edit the generator, then `just topology`.",
         "# Allowed Modbus flows are exactly MASTERS.targets plus OPS -> all PLCS.",
         "# Same-zone rules document policy but are enforced at each PLC, not here.",
+        "# NTP allow class: every OT node/client -> site server scada-1 udp/123.",
         "flush ruleset",
         "",
         "table inet ot_zones {",
@@ -243,12 +435,19 @@ def emit_nftables() -> str:
             f"ip saddr {rule['src']} ip daddr {rule['dst']} "
             "tcp dport 502 ct state new accept"
         )
+    for rule in ntp_allows():
+        lines.append(
+            f"    # {rule['src_name']} -> {rule['dst_name']} (NTP)\n"
+            f"    iifname \"{rule['iif']}\" oifname \"{rule['oif']}\" "
+            f"ip saddr {rule['src']} ip daddr {rule['dst']} "
+            "udp dport 123 ct state new accept"
+        )
     ot_ifs = ", ".join(f'"{z["fw_interface"]}"' for z in ZONES.values())
     lines += [
         "    # Diagnostic echo between OT zones; management is never an OT interface.",
         f"    iifname {{ {ot_ifs} }} oifname {{ {ot_ifs} }} ip protocol icmp icmp type echo-request accept",
         "    # Count and log every denied inter-zone packet; default remains deny.",
-        "    counter log prefix \"OT_FW_DROP \" drop",
+        f"    counter log prefix \"OT_FW_DROP \" group {FW_LOG_GROUP} snaplen 128 drop",
         "  }",
         "}",
         "",
@@ -262,7 +461,7 @@ def emit_yaml() -> str:
         "# 16 OT devices in field/supervisory/operator VLANs, plus ot-switch,",
         "# stateful ot-fw, and a passive Zeek sensor = 19 containers. eth0 is the",
         "# pinned management network; eth1 (eth1-3 on ot-fw) is the OT data plane.",
-        "# ot-switch mirrors endpoint ingress only, so routed traffic is seen once.",
+        "# ot-switch mirrors endpoint ingress + infrastructure-IP egress only.",
         "# PLCs bind their OT address and enforce trusted masters + op-only writes.",
         "# ot-fw has no NAT and is the only container with IPv4 forwarding enabled.",
         "name: ot-anom",
@@ -283,7 +482,7 @@ def emit_yaml() -> str:
             "      kind: linux",
             f"      image: {IMAGE}",
             "      binds:",
-            *[f"        - {b}" for b in BINDS],
+            *[f"        - {b}" for b in endpoint_binds(name)],
             "      exec:",
             f'        - sh -c "{server_cmd(name)}"',
         ]
@@ -297,9 +496,9 @@ def emit_yaml() -> str:
             "      kind: linux",
             f"      image: {IMAGE}",
             "      binds:",
-            *[f"        - {b}" for b in BINDS],
+            *[f"        - {b}" for b in endpoint_binds(name)],
             "      exec:",
-            f'        - sh -c "{ot_node_cmd(name)}"',
+            f'        - sh -c "{endpoint_cmd(name)}"',
         ]
     for name in OPS:
         lines += [
@@ -308,24 +507,29 @@ def emit_yaml() -> str:
             "      kind: linux",
             f"      image: {IMAGE}",
             "      binds:",
-            *[f"        - {b}" for b in BINDS],
+            *[f"        - {b}" for b in endpoint_binds(name)],
             "      exec:",
-            f'        - sh -c "{ot_node_cmd(name)}"',
+            f'        - sh -c "{endpoint_cmd(name)}"',
         ]
     lines += [
-        "    # Managed L2 switch: one access VLAN per zone. Endpoint-only ingress",
-        "    # SPAN sends each request/response to the sensor exactly once.",
+        "    # Managed L2 switch: one access VLAN per zone, br0.101 SVI (.2),",
+        "    # endpoint ingress SPAN, infra-IP egress SPAN, and background services.",
         f"    {OT_SWITCH}:",
         "      kind: linux",
         f"      image: {IMAGE}",
+        "      binds:",
+        "        - ./services:/opt/services:ro",
+        "        - ./fw:/opt/fw:ro",
+        "        - ./switch:/opt/switch:ro",
         "      exec:",
-        f'        - sh -c "{switch_setup_cmd()}"',
+        '        - sh -c "sh /opt/switch/setup.sh"',
         "    # The sole inter-zone router: stateful nftables, explicit Modbus",
-        "    # allows, default deny, no NAT. Rules are generated in fw/nftables.conf.",
+        "    # allows + NTP, default deny, no NAT, SNMP/syslog/NTP services.",
         f"    {OT_FW}:",
         "      kind: linux",
         f"      image: {IMAGE}",
         "      binds:",
+        "        - ./services:/opt/services:ro",
         "        - ./fw:/opt/fw:ro",
         "      exec:",
         f'        - sh -c "{firewall_cmd()}"',
@@ -401,7 +605,7 @@ def selftest() -> int:
     expected_ports = [(i, ZONES[node_zone(n)]["vlan"])
                       for i, n in enumerate(OT_DEVICES, start=1)]
     expected_ports += [(17, 100), (18, 101), (19, 102)]
-    sw_cmd = switch_setup_cmd()
+    sw_cmd = switch_setup_script()
     check(switch_port_vlans() == expected_ports and sensor_switch_port() == 20,
           "VLAN per endpoint/firewall port; sensor is eth20")
     check("vlan_filtering 1" in sw_cmd
@@ -410,11 +614,27 @@ def selftest() -> int:
                   for port, vlan in expected_ports)
           and "${" not in sw_cmd,
           "switch enables VLAN filtering, sets access PVIDs, drops default vid 1")
-    mirror_match = re.search(r"for p in (eth1(?: eth\d+)+); do tc qdisc", sw_cmd)
+    check("bridge vlan add dev br0 vid 101 self" in sw_cmd
+          and "ip link add link br0 name br0.101 type vlan id 101" in sw_cmd
+          and f"ip addr add {SWITCH_SVI_IP}/{OT_MASK} dev br0.101" in sw_cmd
+          and f"ip link set dev br0.101 address {INFRA_MACS['switch_svi']}" in sw_cmd,
+          f"switch creates br0.101 SVI at {SWITCH_SVI_IP}/{OT_MASK} with fixed infra MAC")
+    mirror_match = re.search(
+        r"for p in (eth1(?: eth\d+)+); do\n  tc qdisc add dev \$p clsact\n"
+        r"  tc filter add dev \$p ingress pref 1 matchall action mirred egress "
+        r"mirror dev eth(\d+)", sw_cmd)
     mirrored = mirror_match.group(1).split() if mirror_match else []
     check(mirrored == [f"eth{i}" for i in range(1, 17)]
-          and not {"eth17", "eth18", "eth19"} & set(mirrored),
-          "SPAN mirrors all 16 endpoint ports and no firewall port")
+          and not {"eth17", "eth18", "eth19"} & set(mirrored)
+          and mirror_match is not None
+          and mirror_match.group(2) == str(sensor_switch_port()),
+          "SPAN mirrors all 16 endpoint ingress ports and no firewall port")
+    check(all(
+        f"tc filter add dev $p egress pref {pref} protocol ip flower src_ip {ip} "
+        f"action mirred egress mirror dev eth{sensor_switch_port()}" in sw_cmd
+        for pref, ip in enumerate(INFRA_IPS.values(), start=1))
+        and "src_mac" not in sw_cmd,
+        "egress SPAN mirrors only switch SVI + ot-fw infrastructure source IPs")
     check(f"egress mirror dev eth{sensor_switch_port()}" in sw_cmd
           and f"ip link set eth{sensor_switch_port()} master" not in sw_cmd,
           "sensor port is a mirror destination, not a bridge port")
@@ -434,11 +654,65 @@ def selftest() -> int:
     check({(r["src_name"], r["dst_name"]) for r in firewall_allows()} == expected_pairs,
           "firewall rule matrix equals MASTERS/PLCS/OPS, with nothing else allowed")
     check("ct state established,related accept" in nft
-          and "policy drop" in nft and "OT_FW_DROP " in nft
-          and "counter log prefix" in nft and "icmp type echo-request accept" in nft,
-          "firewall is stateful, default-deny, diagnostic, counted and logged")
+          and "policy drop" in nft
+          and f'counter log prefix "OT_FW_DROP " group {FW_LOG_GROUP} snaplen 128 drop' in nft
+          and "icmp type echo-request accept" in nft,
+          "firewall is stateful, default-deny, diagnostic, counted and NFLOG-logged")
     check(" nat " not in nft and "masquerade" not in nft and "dnat" not in nft,
           "firewall preserves inter-zone IP addresses (no NAT)")
+
+    # Generated NTP allow class: each client -> scada-1 udp/123, exactly once.
+    yaml = emit_yaml()
+    ntp_pattern = re.compile(
+        r'^    iifname "(eth\d)" oifname "(eth\d)" ip saddr (\S+) ip daddr (\S+) '
+        r'udp dport 123 ct state new accept$', re.MULTILINE)
+    actual_ntp = [(m.group(1), m.group(2), m.group(3), m.group(4))
+                  for m in ntp_pattern.finditer(nft)]
+    expected_ntp = [(r["iif"], r["oif"], r["src"], r["dst"])
+                    for r in ntp_allows()]
+    check(actual_ntp == expected_ntp
+          and len(actual_ntp) == len(set(actual_ntp)) == len(ntp_clients())
+          and all(dst == ot_ip(NTP_SERVER) for _i, _o, _s, dst in actual_ntp)
+          and len(actual_ntp) == len(OT_DEVICES) + 1,
+          "NTP allow class has exactly one udp/123 rule per client -> scada-1")
+    check(all(f"ntp-client {ot_ip(NTP_SERVER)} {ot_ip(n)}" in yaml
+              for n in OT_DEVICES if n != NTP_SERVER)
+          and f"ntp-client {ot_ip(NTP_SERVER)} {SWITCH_SVI_IP}" in sw_cmd
+          and f"ntp-client {ot_ip(NTP_SERVER)} {ZONES['supervisory']['fw_ip']}" in firewall_cmd(),
+          "all OT endpoints except the server, plus switch SVI and ot-fw, run NTP clients")
+
+    # Generated service configs bind only OT addresses (never wildcards).
+    cfgs = service_configs()
+    chrony_conf = cfgs["chrony-server.conf"]
+    check(f"bindaddress {ot_ip(NTP_SERVER)}" in chrony_conf
+          and "local stratum 8" in chrony_conf
+          and all(f"allow {zone_subnet(z)}" in chrony_conf for z in ZONES)
+          and "0.0.0.0" not in chrony_conf,
+          "chrony server binds scada-1 OT IP, local stratum 8, allows three OT prefixes")
+    check(f"agentAddress udp:{SWITCH_SVI_IP}:{SNMP_PORT}" in cfgs["snmpd-switch.conf"]
+          and f"agentAddress udp:{ZONES['supervisory']['fw_ip']}:{SNMP_PORT}"
+          in cfgs["snmpd-fw.conf"]
+          and all(f"rocommunity {SNMP_COMMUNITY}" in cfgs[k]
+                  for k in ("snmpd-switch.conf", "snmpd-fw.conf"))
+          and "0.0.0.0" not in cfgs["snmpd-switch.conf"] + cfgs["snmpd-fw.conf"],
+          "snmpd agents bind only switch SVI and ot-fw OT addresses (v2c public RO)")
+    check(f"SYSLOG_SERVER={ot_ip(NTP_SERVER)}" in cfgs["syslog.conf"]
+          and f"SYSLOG_PORT={SYSLOG_PORT}" in cfgs["syslog.conf"]
+          and f"FW_LOG_GROUP={FW_LOG_GROUP}" in cfgs["syslog.conf"],
+          "syslog collector targets scada-1 OT address udp/514; fw logger group carried")
+    check(all("0.0.0.0" not in text for text in [yaml, *cfgs.values()]),
+          "no generated config binds a wildcard address")
+    check("ntp-server /opt/fw/chrony-server.conf" in yaml
+          and "syslog-server /opt/fw/syslog.conf" in yaml
+          and f"snmp-poller {SWITCH_SVI_IP},{ZONES['supervisory']['fw_ip']}" in yaml
+          and f"icmp-monitor {ot_ip(NTP_SERVER)} " in yaml,
+          "scada-1 starts NTP server, syslog collector, SNMP poller and ICMP monitor")
+    check(f"snmp-agent /opt/fw/snmpd-switch.conf" in sw_cmd
+          and f"syslog-client switch {SWITCH_SVI_IP} {OT_SWITCH} /opt/fw/syslog.conf" in sw_cmd
+          and "snmp-agent /opt/fw/snmpd-fw.conf" in firewall_cmd()
+          and f"syslog-client firewall {ZONES['supervisory']['fw_ip']} {OT_FW} "
+          "/opt/fw/syslog.conf" in firewall_cmd(),
+          "ot-switch and ot-fw start SNMP agents and syslog clients on OT addresses")
 
     # Device trust and writer flags are likewise derived from the fleet matrix.
     for plc in PLCS:
@@ -450,13 +724,13 @@ def selftest() -> int:
               and set(plc_trusted_ips(plc)) == {ot_ip(m) for m in trusted_masters(plc)} | set(plc_writer_ips()),
               f"{plc} trust list = its masters + ops; writers = ops")
 
-    yaml = emit_yaml()
     check(yaml.count("    - endpoints:") == len(OT_DEVICES) + len(ZONES) + 1,
           "topology wires 16 endpoints + 3 ot-fw interfaces + sensor (20 links)")
     check(all(f"--bind {ot_ip(p)}" in server_cmd(p) for p in PLCS)
           and "0.0.0.0" not in yaml, "every PLC serves Modbus on its OT address only")
-    check(yaml.count(NO_FORWARD) == len(KINDS["containers"]) - 1
-          and yaml.count(ENABLE_FORWARD) == 1 and ENABLE_FORWARD in firewall_cmd(),
+    all_exec = yaml + "\n" + sw_cmd
+    check(all_exec.count(NO_FORWARD) == len(KINDS["containers"]) - 1
+          and all_exec.count(ENABLE_FORWARD) == 1 and ENABLE_FORWARD in firewall_cmd(),
           f"ip_forward off everywhere except {OT_FW}")
     check(len(KINDS["containers"]) == total + 2 == 19
           and {OT_SWITCH, OT_FW} <= set(KINDS["containers"]),
@@ -490,11 +764,19 @@ def main() -> None:
             print(f"{name}|{m['interval']:g}|{','.join(m['targets'])}")
     if args.out:
         out = Path(args.out)
+        base = out.parent
         out.write_text(emit_yaml())
-        fw_out = Path(args.fw_out) if args.fw_out else out.parent / "fw" / "nftables.conf"
-        fw_out.parent.mkdir(parents=True, exist_ok=True)
+        fw_dir = Path(args.fw_out).parent if args.fw_out else base / "fw"
+        fw_out = Path(args.fw_out) if args.fw_out else fw_dir / "nftables.conf"
+        fw_dir.mkdir(parents=True, exist_ok=True)
         fw_out.write_text(emit_nftables())
-        print(f"wrote {out} and {fw_out}")
+        for filename, text in service_configs().items():
+            (fw_dir / filename).write_text(text)
+        switch_out = base / "switch" / "setup.sh"
+        switch_out.parent.mkdir(parents=True, exist_ok=True)
+        switch_out.write_text(switch_setup_script())
+        switch_out.chmod(0o755)
+        print(f"wrote {out}, {fw_out}, generated fw/*.conf, and {switch_out}")
 
 
 if __name__ == "__main__":

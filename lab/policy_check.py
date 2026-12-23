@@ -16,12 +16,15 @@ import time
 from pathlib import Path
 
 from gen_topology import (
+    INFRA_IPS,
     MASTERS,
+    NTP_SERVER,
     OPS,
     OT_DEVICES,
     OT_FW,
     OT_SWITCH,
     PLCS,
+    SWITCH_SVI_IP,
     ot_ip,
     sensor_switch_port,
 )
@@ -119,6 +122,51 @@ elif mode == "write":
 print(json.dumps({"tid": tid, "port": port, "result": response.hex()}), flush=True)
 s.close()
 '''
+
+
+# Executed via `docker exec -i <source> python3 - <source_ip>`. Sends one valid
+# NTPv4 mode-3 request to scada-1 and validates the mode-4 server reply.
+NTP_PROBE = r'''
+import socket
+import struct
+import sys
+import time
+
+source, server = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((source, 0))
+s.settimeout(2.0)
+when = time.time() + 2208988800
+sec = int(when) & 0xFFFFFFFF
+frac = int((when % 1) * (1 << 32)) & 0xFFFFFFFF
+xmt = struct.pack("!II", sec, frac)
+request = bytes([0x23, 0, 6, 0xEC]) + b"\x00" * 36 + xmt
+s.sendto(request, (server, 123))
+try:
+    data, _ = s.recvfrom(1024)
+except (TimeoutError, socket.timeout, OSError) as exc:
+    print(f"no NTP reply from {server}: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+if len(data) < 48 or (data[0] & 7) != 4 or not (1 <= data[1] <= 15):
+    print(f"invalid NTP reply len={len(data)} mode={data[0] & 7} "
+          f"stratum={data[1] if len(data) > 1 else '?'}", file=sys.stderr)
+    raise SystemExit(1)
+if data[24:32] != xmt:
+    print("NTP reply did not echo our transmit timestamp", file=sys.stderr)
+    raise SystemExit(1)
+print(f"mode=4 stratum={data[1]} version={(data[0] >> 3) & 7}", flush=True)
+'''
+
+
+def syslog_drop_matches(source_ip: str, dpt: str = "161") -> list[str]:
+    result = docker("exec", f"clab-ot-anom-{NTP_SERVER}", "sh", "-c",
+                    "cat /var/log/ot-syslog.log 2>/dev/null || true", check=False)
+    matches = []
+    for line in result.stdout.splitlines():
+        if (line.startswith("<164>") and "OT_FW_DROP" in line
+                and f"SRC={source_ip}" in line and f"DPT={dpt}" in line):
+            matches.append(line)
+    return matches
 
 
 class CheckFailure(RuntimeError):
@@ -224,17 +272,89 @@ def mgmt_refused() -> str:
 
 
 def mirror_scope() -> str:
+    infra_ips = set(INFRA_IPS.values())
     for port in range(1, len(OT_DEVICES) + 1):
-        result = docker("exec", f"clab-ot-anom-{OT_SWITCH}", "tc", "filter", "show",
-                        "dev", f"eth{port}", "ingress")
-        if "mirred" not in result.stdout:
+        ingress = docker("exec", f"clab-ot-anom-{OT_SWITCH}", "tc", "filter", "show",
+                         "dev", f"eth{port}", "ingress")
+        if "mirred" not in ingress.stdout:
             raise CheckFailure(f"endpoint eth{port} has no ingress mirror")
+        egress = docker("exec", f"clab-ot-anom-{OT_SWITCH}", "tc", "filter", "show",
+                        "dev", f"eth{port}", "egress")
+        seen = {ip for ip in infra_ips if f"src_ip {ip}" in egress.stdout}
+        if (seen != infra_ips or "mirred" not in egress.stdout
+                or "src_mac" in egress.stdout):
+            raise CheckFailure(
+                f"endpoint eth{port} egress mirror not scoped to infra IPs: {seen}")
     for port in range(len(OT_DEVICES) + 1, sensor_switch_port()):
-        result = docker("exec", f"clab-ot-anom-{OT_SWITCH}", "tc", "filter", "show",
-                        "dev", f"eth{port}", "ingress")
-        if "mirred" in result.stdout:
-            raise CheckFailure(f"firewall port eth{port} must not be mirrored")
-    return "16 endpoint mirrors; no mirror on any ot-fw access port"
+        for direction in ("ingress", "egress"):
+            result = docker("exec", f"clab-ot-anom-{OT_SWITCH}", "tc", "filter",
+                            "show", "dev", f"eth{port}", direction)
+            if "mirred" in result.stdout:
+                raise CheckFailure(f"firewall port eth{port} {direction} must not be mirrored")
+    return ("16 endpoint ingress mirrors; egress mirrors only switch SVI + ot-fw "
+            "infrastructure source IPs; no mirror on any ot-fw access port")
+
+
+def ntp_ok(source: str) -> str:
+    result = subprocess.run(
+        ["docker", "exec", "-i", f"clab-ot-anom-{source}", "python3", "-",
+         ot_ip(source), ot_ip(NTP_SERVER)],
+        cwd=LAB, text=True, input=NTP_PROBE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode:
+        raise CheckFailure(result.stderr.strip() or result.stdout.strip()
+                           or f"NTP probe exited {result.returncode}")
+    return result.stdout.strip()
+
+
+def snmpget_blocked() -> str:
+    before = fw_drop_count()
+    result = docker("exec", f"clab-ot-anom-op-1", "snmpget", "-v2c", "-c", "public",
+                    "-t", "1", "-r", "0", "-On", SWITCH_SVI_IP,
+                    "1.3.6.1.2.1.1.3.0", check=False)
+    combined = (result.stdout + result.stderr).strip()
+    if result.returncode == 0:
+        raise CheckFailure(f"op-1 snmpget to switch SVI unexpectedly succeeded: {combined}")
+    if "Timeout" not in combined and "No Response" not in combined:
+        raise CheckFailure(f"op-1 snmpget failed for a non-timeout reason: {combined!r}")
+    after = fw_drop_count()
+    if after <= before:
+        raise CheckFailure(f"firewall drop counter did not increase ({before} -> {after})")
+    return f"timed out; drop counter {before} -> {after}"
+
+
+def syslog_switch_link_up() -> str:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        result = docker("exec", f"clab-ot-anom-{NTP_SERVER}", "sh", "-c",
+                        "cat /var/log/ot-syslog.log 2>/dev/null || true", check=False)
+        for line in result.stdout.splitlines():
+            if line.startswith("<190>") and "ot-switch" in line and "link up" in line:
+                return line[:140]
+        time.sleep(0.25)
+    raise CheckFailure("scada-1 syslog has no switch link-up lines (<190> local7.info)")
+
+
+def syslog_fw_drop(baseline: int, source_ip: str, dpt: str = "161") -> str:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        matches = syslog_drop_matches(source_ip, dpt)
+        if len(matches) > baseline:
+            return matches[-1][:180]
+        time.sleep(0.25)
+    raise CheckFailure(
+        f"scada-1 syslog lacks new local4.warning firewall drop "
+        f"SRC={source_ip} DPT={dpt} (existing matches={baseline})")
+
+
+def switch_snmp_allowed() -> str:
+    result = docker("exec", f"clab-ot-anom-{NTP_SERVER}", "snmpget", "-v2c", "-c",
+                    "public", "-t", "1", "-r", "0", "-On", SWITCH_SVI_IP,
+                    "1.3.6.1.2.1.1.3.0", "1.3.6.1.2.1.2.2.1.2.1")
+    lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        raise CheckFailure(f"unexpected snmpget output: {result.stdout!r}")
+    return f"scada-1 -> switch SVI SNMP OK ({len(lines)} OIDs)"
 
 
 def sensor_once() -> str:
@@ -306,6 +426,16 @@ def main() -> int:
     check("PLC write policy", rejected_write)
     check("P0 management-plane isolation", mgmt_refused)
     check("sensor exactly-once inter-zone visibility", sensor_once)
+
+    # Background OT chatter: NTP allow class, SNMP allow/deny, syslog delivery.
+    check("NTP PLC -> scada-1 succeeds", lambda: ntp_ok("plc-01"))
+    check("NTP op-1 -> scada-1 succeeds", lambda: ntp_ok("op-1"))
+    check("SNMP scada-1 -> switch SVI succeeds", switch_snmp_allowed)
+    syslog_baseline = len(syslog_drop_matches(ot_ip("op-1"), "161"))
+    check("SNMP op-1 -> switch SVI is dropped by firewall", snmpget_blocked)
+    check("firewall drop appears in scada-1 syslog as local4.warning",
+          lambda: syslog_fw_drop(syslog_baseline, ot_ip("op-1"), "161"))
+    check("scada-1 syslog has switch link-up lines", syslog_switch_link_up)
 
     if failures:
         print(f"policy-check: {failures} failure(s)", file=sys.stderr)
