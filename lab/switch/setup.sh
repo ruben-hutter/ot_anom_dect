@@ -3,7 +3,7 @@
 set -e
 ip link add br0 type bridge
 ip link set dev br0 address 02:aa:00:00:00:01
-ip link set dev br0 type bridge vlan_filtering 1
+ip link set dev br0 type bridge vlan_filtering 1 stp_state 0
 for p in eth1 eth2 eth3 eth4 eth5 eth6 eth7 eth8 eth9 eth10 eth11 eth12 eth13 eth14 eth15 eth16 eth17 eth18 eth19; do ip link set $p master br0; echo 1 > /proc/sys/net/ipv6/conf/$p/disable_ipv6; ip link set $p up; done
 echo 1 > /proc/sys/net/ipv6/conf/eth20/disable_ipv6
 echo 1 > /proc/sys/net/ipv6/conf/br0/disable_ipv6
@@ -59,6 +59,29 @@ for p in eth1 eth2 eth3 eth4 eth5 eth6 eth7 eth8 eth9 eth10 eth11 eth12 eth13 et
   tc filter add dev $p egress pref 2 protocol ip flower src_ip 172.31.100.1 action mirred egress mirror dev eth20
   tc filter add dev $p egress pref 3 protocol ip flower src_ip 172.31.101.1 action mirred egress mirror dev eth20
   tc filter add dev $p egress pref 4 protocol ip flower src_ip 172.31.102.1 action mirred egress mirror dev eth20
+  tc filter add dev $p egress pref 5 protocol all flower dst_mac 01:80:c2:00:00:00 action mirred egress mirror dev eth20
+done
+# User-space RSTP: one bridge/root, direct endpoint edge ports, hello 2 s.
+mkdir -p /run/mstpd
+mstpd -d -v 2 >/tmp/mstpd.log 2>&1 &
+rstp_tries=0
+until mstpctl addbridge br0 2>/dev/null; do
+  rstp_tries=$((rstp_tries + 1))
+  if [ $rstp_tries -ge 50 ]; then cat /tmp/mstpd.log >&2; exit 1; fi
+  sleep 0.05
+done
+mstpctl setforcevers br0 rstp
+mstpctl sethello br0 2
+mstpctl settreeprio br0 0 0
+for p in eth1 eth2 eth3 eth4 eth5 eth6 eth7 eth8 eth9 eth10 eth11 eth12 eth13 eth14 eth15 eth16 eth17 eth18 eth19; do
+  mstpctl setportadminedge br0 $p yes
+  mstpctl setportp2p br0 $p yes
+done
+# Learn the first endpoint MAC independently on each endpoint port.
+nft add table bridge ot_port_security
+nft add chain bridge ot_port_security prerouting '{ type filter hook prerouting priority -300; policy accept; }'
+for p in eth1 eth2 eth3 eth4 eth5 eth6 eth7 eth8 eth9 eth10 eth11 eth12 eth13 eth14 eth15 eth16; do
+  sh /opt/switch/port-security.sh "$p" >"/tmp/port-security-$p.log" 2>&1 &
 done
 echo 0 > /proc/sys/net/ipv4/ip_forward
 (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.101.2 >/tmp/ntp-client.log 2>&1 &)

@@ -23,9 +23,9 @@ forwarding, and management never carries Modbus.
                            nftables forward chain
                        default deny, no NAT, no eth0 Modbus
 
- ot-switch eth1…eth16: endpoint ingress + infra-IP egress mirrors
+ ot-switch eth1…eth16: endpoint ingress + infra-IP/BPDU egress mirrors
  (firewall ports are NOT mirrored)  ──► eth20 ──► sensor (Zeek + icsnpp-modbus)
-                                                   no IP on the OT plane
+                                           no OT IP + all eth1 egress dropped
                                                          │
                                       sensor/detector.py (k-means + EWMA)
                                       → data/tier2-inbox/incident-*/ (Tier-2)
@@ -70,9 +70,10 @@ untouched.
 
 The generator derives all 67 firewall allows (50 Modbus tcp/502 + 17 NTP
 udp/123) and every PLC trust/writer list from `MASTERS`, `PLCS`, and `OPS`,
-then writes `clab-ot-anom.clab.yml`, `fw/nftables.conf`, `fw/*.conf` and
-`switch/setup.sh`. Run `just topology` after changing either fleet addresses
-or the traffic matrix; never hand-edit the generated files.
+then writes `clab-ot-anom.clab.yml`, `fw/nftables.conf`, `fw/*.conf`,
+`switch/setup.sh` and `switch/port-security.sh`. Run `just topology` after
+changing fleet addressing, link parameters, switch services or the traffic
+matrix; never hand-edit generated files.
 
 ### Background OT chatter
 
@@ -101,16 +102,26 @@ same Modbus windows as before.
 
 The SPAN is a `clsact` mirror on all 16 **endpoint** switch ports: an ingress
 `matchall` filter sends every packet received by an endpoint to `eth20`,
-and four egress `flower src_ip` filters per endpoint port mirror packets
-originated by the switch SVI and `ot-fw`'s three zone addresses (`INFRA_IPS`). Endpoint unicast
-traffic is therefore seen once at the receiving endpoint (so Modbus
-request/response pairs are not duplicated); infrastructure-originated packets
-— SNMP replies from the switch/fw, syslog, the firewall's own NTP/ICMP traffic
-and routed ICMP replies — are visible via the egress filters without mirroring
-every routed packet (L2 `src_mac` matching would duplicate all inter-zone
-traffic because `ot-fw` rewrites the Ethernet source MAC). `ot-fw`'s three
-access ports are deliberately never mirrored. Broadcast ARP can appear on
-more than one endpoint ingress. Firewall ports remain unmirrored by design.
+four egress `flower src_ip` filters per endpoint port mirror packets
+originated by the switch SVI and `ot-fw`'s three zone addresses (`INFRA_IPS`),
+and a fifth non-IP egress `flower dst_mac 01:80:c2:00:00:00` rule mirrors each
+mstpd BPDU. Endpoint unicast traffic is therefore seen once at the receiving
+endpoint (so Modbus request/response pairs are not duplicated);
+infrastructure-originated packets — SNMP replies from the switch/fw, syslog,
+the firewall's own NTP/ICMP traffic and routed ICMP replies — are visible via
+the egress filters without mirroring every routed packet (L2 `src_mac` matching
+would duplicate all inter-zone traffic because `ot-fw` rewrites the Ethernet
+source MAC). BPDUs are a separate, infrastructure-only class: they do not
+interact with Modbus exactly-once accounting. `ot-fw`'s three access ports are
+deliberately never mirrored. Broadcast ARP can appear on more than one endpoint
+ingress. Firewall ports remain unmirrored by design.
+
+Every OT-plane veth is **MTU 1500** (both ends of all 16 endpoint, three fw and
+one sensor link); management links are untouched. Consequently a fresh TCP SYN
+advertises **MSS 1460**. SPAN copies complete L2 frames as received — the SVI
+inherits MTU 1500 and the sensor's `eth1` is 1500 as well. Zeek has no stock STP
+analyzer, so BPDUs are observed in the raw pcaps; generic `conn.log` may show
+link-local frames, if anything, and `modbus_detailed.log` never changes shape.
 
 Since there is no NAT, Zeek retains the real supervisory (`172.31.101.x`) and
 operator (`172.31.102.x`) addresses. A flow blocked by `ot-fw` appears only as
@@ -134,6 +145,29 @@ source port and Zeek uid) followed by the same Modbus stream. A PLC restart is
 a request/response gap for every poller of that PLC, then fresh connections as
 service resumes; attempted connections during the outage create no Modbus
 request/response records.
+
+### Switch and link realism
+
+| Feature | Modelled how | How to observe / verify |
+|---|---|---|
+| Plant Ethernet MTU and TCP MSS | Per-link `mtu: 1500` on all **20 OT-plane links** (16 endpoint + 3 fw + sensor), emitted by the generator; `br0` and `br0.101` inherit 1500. Management veths are unchanged. | `just switch-check` checks both ends of every link and a fresh SYN's **MSS 1460**; or `docker exec clab-ot-anom-plc-01 ip link show eth1`. |
+| RSTP | `mstpd` drives user-space RSTP while kernel bridge STP stays off (`stp_state=0`). The only bridge is priority-0 root; all 19 access ports are point-to-point admin-edge ports and forward immediately. Hello time is **2 s**. | `just switch-check` asserts root/forwarding state and captures three BPDUs on `plc-01:eth1` and the matching mirrored stream on the sensor. `mstpctl showbridge br0` / `showport br0` on `ot-switch` shows the live state. |
+| BPDU visibility | One additional egress `flower` mirror per endpoint port matches `01:80:c2:00:00:00`; this catches non-IP switch-infrastructure BPDUs that the four `src_ip` mirrors cannot. | A 30 s `just capture` puts endpoint BPDUs in the merged pcap and the independent SPAN stream in `data/capture-<ts>/sensor.pcap`. `tcpdump -nn -tt -r that-file 'ether dst 01:80:c2:00:00:00'` shows the two-second hello cadence. |
+| One-way passive TAP | Sensor `eth1` has no OT address **and** its generated exec installs a clsact `matchall action drop` on every egress attempt. Management `eth0` and Zeek's receive path are unaffected. | `just sensor-oneway-check` listens on `ot-switch:eth20`, attempts a raw `AF_PACKET` transmission from the sensor, and requires both an increased local drop counter and no frame at the switch. |
+| Sticky-MAC port security | After each endpoint's first dynamic source-MAC FDB entry, a generated worker adds one bridge-family nftables pre-routing rule: another source on that port is counted and dropped. Exactly the 16 endpoint ports participate; fw ports, the sensor port, VLAN filtering and SPAN are independent. | `just port-security-check` verifies all learned MACs, sends a spoofed raw frame from `op-1`, requires its per-port counter to increase, then proves the real MAC still reaches `op-2`. `nft list chain bridge ot_port_security prerouting` on `ot-switch` exposes every rule/counter. |
+
+`mstpd` 0.2.0 is built from Debian's official, SHA256-pinned source tarball in
+a separate Docker build stage because it entered Debian after bookworm; only
+`mstpd`, `mstpctl` and their licence enter the runtime image. No compiler or
+newer libc is installed in lab nodes.
+
+**Explicitly not modelled:** storm control; IGMP or DHCP snooping; QoS/DSCP
+marking and queueing (pymodbus, like many simple OT devices, sends ToS 0);
+redundant power supplies or links (so no real loop-block/recovery scenario);
+and switch-CPU control-plane protection (including CoPP/BPDU guard). Port
+security is one sticky MAC per directly attached endpoint, not 802.1X, dynamic
+reauthentication, aging, or a violation-shutdown mode. Link impairment is also
+out of scope.
 
 ### Live traffic dynamics
 
@@ -173,9 +207,9 @@ own PATH and checks the binary's setuid bit itself (the dev shell's
 | `scada-1` | site SCADA (`modbus/master.py`): slower 5 s scan over **all** PLCs, checks setpoints more often. Also site time server (`chronyd -x`), syslog collector (`/var/log/ot-syslog.log`), SNMPv2c NMS poller and ICMP reachability monitor. |
 | `historian-1` | logging poller (`modbus/master.py`): slowest sweep (30 s), FC4 only — never reads setpoints, plus NTP client. |
 | `op-1`, `op-2` | operator consoles (`modbus/op.py` manual; `modbus/operator.py` shift-hour Poisson setpoint writes + read-back), plus NTP client. |
-| `ot-switch` | managed OT data-plane switch (node image): `br0` with `vlan_filtering=1`, one access PVID per zone, three untagged access ports for `ot-fw`, and management SVI `br0.101` = `172.31.101.2/24` with `snmpd`. A `clsact` ingress `mirred` filter on each **endpoint** port plus four `src_ip` egress filters per endpoint port mirror to `eth20`/sensor (generated `switch/setup.sh`). Also runs the NTP client and syslog switch client. Firewall ports and the sensor port are not mirror sources. |
+| `ot-switch` | managed OT data-plane switch (node image): MTU-1500 links; `br0` with `vlan_filtering=1`, one access PVID per zone and three untagged fw access ports; user-space RSTP via `mstpd` (2 s BPDUs, immediate edge forwarding); management SVI `br0.101` = `172.31.101.2/24` with `snmpd`. Generated `switch/setup.sh` mirrors endpoint ingress plus four infra-IP/BPDU egress classes per port to `eth20`; `switch/port-security.sh` learns and enforces one sticky MAC per endpoint. Also runs NTP and syslog clients. Firewall and sensor ports are not mirror sources or sticky-MAC ports. |
 | `ot-fw` | the only forwarding container (`ip_forward=1`): nftables stateful default-deny inter-zone firewall, generated explicit tcp/502 matrix + 17-rule NTP class, diagnostic ICMP echo, NFLOG-logged denied packets, no NAT; runs `snmpd`, the NTP client and the NFLOG → syslog deny forwarder. |
-| `sensor` | passive tap (`ot-anom-sensor:latest`): Zeek 7.2 + vendored `cisagov/icsnpp-modbus` + `conn`/`ntp`/`snmp`/`syslog` analyzers sniffing `eth20`'s mirror; no IP on the OT plane. JSON logs (`modbus_detailed.log`, `ntp.log`, `snmp.log`, `syslog.log`, `conn.log`, …) land in `data/sensor-logs/` on the host (`modbus_detailed.log` is what the detector tails). |
+| `sensor` | one-way passive tap (`ot-anom-sensor:latest`): Zeek 7.2 + vendored `cisagov/icsnpp-modbus` + `conn`/`ntp`/`snmp`/`syslog` analyzers sniffing `eth20`'s mirror at MTU 1500; no OT IP and every `eth1` egress attempt hits a tc drop. JSON logs (`modbus_detailed.log`, `ntp.log`, `snmp.log`, `syslog.log`, `conn.log`, …) land in `data/sensor-logs/` on the host (`modbus_detailed.log` is what the detector tails). |
 
 Pollers run on demand (`just run` / `just capture` start them, they exit
 after the duration); operators run only on explicit `just operators`; the
@@ -240,14 +274,19 @@ no unit filter, no connection limit, no idle timeout, no response delay.
 `just up` builds `ot-anom-node:latest` from `node.Dockerfile` when missing or
 older than that Dockerfile (digest-pinned debian:bookworm-slim + python3-pymodbus
 + tcpdump + iproute2 + iputils-ping + nftables + chrony + snmpd/snmp —
-`--no-install-recommends`, no per-node apt-get at deploy). To rebuild
-explicitly after dependency changes, run `just node-build`. `just up` also
-builds `ot-anom-sensor:latest` from `sensor.Dockerfile` when missing (upstream
-`zeek/zeek` image + the vendored `icsnpp/` scripts installed under
+`--no-install-recommends`, no per-node apt-get at deploy; `mstpd`/`mstpctl`
+are built in a separate stage from Debian's SHA256-pinned source tarball, since
+the package entered Debian after bookworm). To rebuild explicitly after
+dependency changes, run `just node-build`. `just up` also builds
+`ot-anom-sensor:latest` from `sensor.Dockerfile` when missing **or older than
+that Dockerfile** (upstream `zeek/zeek` image plus `iproute2` and `tcpdump` for
+the one-way tap checks, the vendored `icsnpp/` scripts installed under
 `share/zeek/site`, a `local.zeek` policy loading `icsnpp` plus
 `conn`/`ntp`/`snmp`/`syslog` analyzers with JSON logging, and `zeek -i eth1`
-as the entry command). Rebuild after changing `sensor.Dockerfile` or scripts
-with `just sensor-build`.
+as the entry command). Rebuild after changing `node.Dockerfile`,
+`sensor.Dockerfile` or vendored scripts with `just node-build` and
+`just sensor-build` (both rebuild automatically at `just up` when their
+Dockerfile is newer than the image).
 
 ## Recipes (`just`, run from this directory)
 
@@ -264,7 +303,7 @@ with `just sensor-build`.
 | `just recon [plc=plc-01] [src=scada-1]` | live raw-frame Modbus scanner from `src`: `0x2B` device-id probe, FC 0x07/0x0B/0x11/0x16/0x17/0x18, FC 08 echo/sub-function, unit-id sweep (0, 1, 2, 255), out-of-range read and over-long write (from a non-writer source such as the default `scada-1` the over-long write shows the write-policy exception 0x01, from `op-1`/`op-2` the quantity check 0x03; FC 0x04 quantity 126 shows 0x03 on every source); prints what came back and exits non-zero on any mismatch |
 | `just policy-check` | live full allow matrix + representative inter-zone drops/counters + PLC refusals, write exception 0x01 and PLC wire behaviour (device id without `pymodbus`, FC set exceptions, FC08 echo, unit-id drop, 0x03/0x02 cases, connection #9 refused) + P0 management isolation + sensor exactly-once + NTP/SNMP allow/deny + firewall-drop syslog + switch link-up syslog checks; non-zero on any failure |
 | `just fw-log` | show live nftables rules/counters and recent `OT_FW_DROP` lines forwarded into `scada-1`'s syslog |
-| `just capture [secs=30]` | tcpdump all `eth1` traffic on **all** PLCs plus non-Modbus `scada-1` OT traffic (deduplicated against PLC captures) + run the pollers + one blocked SNMP probe to exercise firewall-drop syslog → mixed pcaps in `data/capture-<ts>/`, merged fleet view `data/capture-<ts>.pcap`, and a copy of the sensor's `modbus_detailed.log` |
+| `just capture [secs=30]` | tcpdump all `eth1` traffic on **all** PLCs plus non-Modbus `scada-1` OT traffic (deduplicated against PLC captures) + run the pollers + one blocked SNMP probe to exercise firewall-drop syslog → mixed pcaps in `data/capture-<ts>/`, merged fleet view `data/capture-<ts>.pcap` (BPDUs included from the endpoint taps), the sensor's raw SPAN pcap `data/capture-<ts>/sensor.pcap` (not merged — it duplicates mirrored Modbus), and a copy of the sensor's `modbus_detailed.log` |
 | `just down` | tear down |
 | `just check` | run all offline selftests (generator, PLC server, simulator, featurizer incl. `--zeek`, detectors, live sensor detector replay/escalation, benchmark) |
 | `just topology` | regenerate `clab-ot-anom.clab.yml`, `fw/nftables.conf`, `fw/*.conf` service configs and `switch/setup.sh` from `gen_topology.py` |
@@ -403,8 +442,11 @@ multiple episodes continuously without poller phase resets across boundaries:
 
 The sensor never touches the OT data plane: `ot-switch` copies every frame
 received on a mirrored **endpoint** port (not an `ot-fw` port) to the mirror
-port, and the sensor's `eth1` has no IP — it can only listen. Zeek's built-in Modbus parser plus the vendored
-`cisagov/icsnpp-modbus` scripts (see `icsnpp/PROVENANCE.md`) dissect it into
+port, and the sensor's `eth1` has no IP **and** a clsact egress drop — a
+compromised sensor cannot inject or answer anything on the tap (it can only
+listen; management `eth0` is unaffected). Zeek's built-in Modbus parser plus
+the vendored `cisagov/icsnpp-modbus` scripts (see `icsnpp/PROVENANCE.md`)
+dissect it into
 JSON logs (`modbus_detailed.log`: one record per matched request/response
 pair with `func`, `address`, `quantity`, `request_values`, `response_values`,
 `exception_code`). The log dir is bind-mounted to `data/sensor-logs/`.

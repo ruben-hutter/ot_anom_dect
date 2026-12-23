@@ -39,17 +39,19 @@ Details: [`lab/README.md`](lab/README.md).
 
 | Path | What it is |
 |---|---|
-| `lab/justfile` | lab, sensor and offline pipeline commands (`up`, `hello`, `run`, `sp`, `recon`, `policy-check`, `fw-log`, `capture`, `sensor-status`, `sensor-logs`, `train-baseline`, `detect`, `inject-flood`, `inbox`, `down`, `topology`, `simulate`, `featurize*`, `benchmark`, `check`) |
+| `lab/justfile` | lab, sensor and offline pipeline commands (`up`, `hello`, `run`, `sp`, `recon`, `policy-check`, `switch-check`, `sensor-oneway-check`, `port-security-check`, `fw-log`, `capture`, `sensor-status`, `sensor-logs`, `train-baseline`, `detect`, `inject-flood`, `inbox`, `down`, `topology`, `simulate`, `featurize*`, `benchmark`, `check`) |
 | `lab/gen_topology.py` | fleet, zones, routes and policy definitions (single source of truth): emits the containerlab topology, generated nftables traffic matrix (Modbus + NTP rule class), service configs and `switch/setup.sh` |
 | `lab/clab-ot-anom.clab.yml` | generated containerlab topology (16 OT devices, VLAN `ot-switch`, stateful `ot-fw`, `sensor`); edit `gen_topology.py`, run `just topology` |
 | `lab/fw/nftables.conf` | generated default-deny inter-zone firewall policy: each master's targets + both operators to all PLCs tcp/502, every OT node → `scada-1` udp/123 NTP, diagnostic ICMP echo, NFLOG-logged drops, no NAT |
 | `lab/fw/*.conf` | generated daemon configs: chrony NTP server allow list, snmpd agents on switch SVI/`ot-fw`, syslog collector target/NFLOG group |
-| `lab/switch/setup.sh` | generated `ot-switch` setup: VLAN bridge `br0`, SVI `br0.101` (`172.31.101.2`), endpoint-ingress + infra-IP-egress SPAN, switch background services |
+| `lab/switch/setup.sh` | generated `ot-switch` setup: MTU-1500 links + VLAN bridge `br0`, SVI `br0.101` (`172.31.101.2`), endpoint-ingress + infra-IP + BPDU egress SPAN, user-space RSTP via `mstpd`, sticky-MAC launchers and switch background services |
+| `lab/switch/port-security.sh` | generated sticky-MAC learner: waits for an endpoint's first dynamic MAC, then installs a bridge-nft pre-routing drop for any other source on that port |
+| `lab/switch_check.py` | live switch/link realism checks (MTU + MSS, RSTP + mirrored BPDUs, one-way sensor, sticky-MAC spoof counter) + parsers selftest (`just switch-check` / `just sensor-oneway-check` / `just port-security-check`) |
 | `lab/services/` | background OT chatter scripts bind-mounted into the nodes: query-only NTP client/server, SNMPv2c agent/poller, syslog collector/clients, ICMP monitor |
 | `lab/policy_check.py` | live full-matrix firewall/PLC/P0 checks, PLC wire-behaviour checks (device id, FC set, unit filter, connection limit), NTP/SNMP/syslog checks + exactly-once inter-zone sensor assertion (`just policy-check`) |
 | `lab/dynamics_check.py` | accelerated ~90 s live test of sensor-observed scan jitter/stalls, reconnect handshakes, and supervised PLC outage/recovery (`just dynamics-check`) |
-| `lab/node.Dockerfile` | node image: digest-pinned debian:bookworm-slim + python3-pymodbus + tcpdump + iproute2 + iputils-ping + nftables + chrony + snmpd/snmp → `ot-anom-node:latest` |
-| `lab/sensor.Dockerfile` | sensor image: `zeek/zeek` + vendored `cisagov/icsnpp-modbus` scripts + conn/ntp/snmp/syslog analyzers, JSON logs, sniffing the SPAN port → `ot-anom-sensor:latest` |
+| `lab/node.Dockerfile` | node image: digest-pinned debian:bookworm-slim + python3-pymodbus + tcpdump + iproute2 + iputils-ping + nftables + chrony + snmpd/snmp + `mstpd`/`mstpctl` (built from Debian's SHA256-pinned 0.2.0 source in a separate stage) → `ot-anom-node:latest` |
+| `lab/sensor.Dockerfile` | sensor image: `zeek/zeek` + `iproute2`/`tcpdump` for the one-way tap + vendored `cisagov/icsnpp-modbus` scripts + conn/ntp/snmp/syslog analyzers, JSON logs, sniffing the SPAN port → `ot-anom-sensor:latest` |
 | `lab/icsnpp/` | vendored icsnpp-modbus Zeek scripts (`modbus_detailed.log` etc.; see `PROVENANCE.md`) |
 | `lab/modbus/` | pymodbus scripts bind-mounted into the nodes: `server.py` + `supervise.sh` (PLC wire/process behaviour + restarts), `master.py` (jittered scan loop + session reconnects), `operator.py` (shift-hour writes), `op.py` (manual setpoint write), `recon.py` (raw-frame scanner for `just recon`) |
 | `lab/simulate.py` | **offline** continuous fleet-shaped traffic simulator → `events.jsonl` (normal + 8 anomaly scenarios incl. `recon`/`plc-restart`, deterministic per `--seed`; imports the generator's dynamics) |

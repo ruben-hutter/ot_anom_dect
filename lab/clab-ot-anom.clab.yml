@@ -197,32 +197,52 @@ topology:
         - ./fw:/opt/fw:ro
       exec:
         - sh -c "ip link set eth1 address 02:aa:00:00:00:11 && echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.1/24 dev eth1 && ip link set eth1 up && ip link set eth2 address 02:aa:00:00:00:12 && echo 1 > /proc/sys/net/ipv6/conf/eth2/disable_ipv6 && ip addr add 172.31.101.1/24 dev eth2 && ip link set eth2 up && ip link set eth3 address 02:aa:00:00:00:13 && echo 1 > /proc/sys/net/ipv6/conf/eth3/disable_ipv6 && ip addr add 172.31.102.1/24 dev eth3 && ip link set eth3 up && echo 1 > /proc/sys/net/ipv4/ip_forward && nft -f /opt/fw/nftables.conf && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.101.1 >/tmp/ntp-client.log 2>&1 &) && (sh /opt/services/start.sh snmp-agent /opt/fw/snmpd-fw.conf >/tmp/snmpd.log 2>&1 &) && (sh /opt/services/start.sh syslog-client firewall 172.31.101.1 ot-fw /opt/fw/syslog.conf >/tmp/syslog-client.log 2>&1 &) && echo ot-fw-ready"
-    # Passive Zeek sensor: no OT IP; eth1 is a pure mirror destination.
+    # Receive-only Zeek sensor: no OT IP; eth1 drops every attempted egress.
     sensor:
       kind: linux
       image: ot-anom-sensor:latest
       binds:
         - ./data/sensor-logs:/var/log/zeek
       exec:
-        - sh -c "echo 0 > /proc/sys/net/ipv4/ip_forward"
+        - sh -c "echo 0 > /proc/sys/net/ipv4/ip_forward && ip link set eth1 up && tc qdisc add dev eth1 clsact && tc filter add dev eth1 egress pref 1 matchall action drop && echo sensor-receive-only"
   links:
     - endpoints: ["ot-switch:eth1", "plc-01:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth2", "plc-02:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth3", "plc-03:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth4", "plc-04:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth5", "plc-05:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth6", "plc-06:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth7", "plc-07:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth8", "plc-08:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth9", "plc-09:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth10", "plc-10:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth11", "hmi-1:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth12", "hmi-2:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth13", "scada-1:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth14", "historian-1:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth15", "op-1:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth16", "op-2:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth17", "ot-fw:eth1"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth18", "ot-fw:eth2"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth19", "ot-fw:eth3"]
+      mtu: 1500
     - endpoints: ["ot-switch:eth20", "sensor:eth1"]
+      mtu: 1500

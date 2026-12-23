@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 from gen_topology import (
+    BPDU_MAC,
     DEVICE_APP_NAME,
     DEVICE_MODEL,
     DEVICE_REVISION,
@@ -528,10 +529,10 @@ def mirror_scope() -> str:
         egress = docker("exec", f"clab-ot-anom-{OT_SWITCH}", "tc", "filter", "show",
                         "dev", f"eth{port}", "egress")
         seen = {ip for ip in infra_ips if f"src_ip {ip}" in egress.stdout}
-        if (seen != infra_ips or "mirred" not in egress.stdout
-                or "src_mac" in egress.stdout):
+        if (seen != infra_ips or f"dst_mac {BPDU_MAC}" not in egress.stdout
+                or "mirred" not in egress.stdout or "src_mac" in egress.stdout):
             raise CheckFailure(
-                f"endpoint eth{port} egress mirror not scoped to infra IPs: {seen}")
+                f"endpoint eth{port} egress mirror lacks infra IP/BPDU scope: {seen}")
     for port in range(len(OT_DEVICES) + 1, sensor_switch_port()):
         for direction in ("ingress", "egress"):
             result = docker("exec", f"clab-ot-anom-{OT_SWITCH}", "tc", "filter",
@@ -539,7 +540,7 @@ def mirror_scope() -> str:
             if "mirred" in result.stdout:
                 raise CheckFailure(f"firewall port eth{port} {direction} must not be mirrored")
     return ("16 endpoint ingress mirrors; egress mirrors only switch SVI + ot-fw "
-            "infrastructure source IPs; no mirror on any ot-fw access port")
+            "infrastructure source IPs plus RSTP BPDUs; no mirror on any ot-fw access port")
 
 
 def ntp_ok(source: str) -> str:

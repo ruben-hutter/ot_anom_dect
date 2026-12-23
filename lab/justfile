@@ -35,7 +35,15 @@ up: topology
         {{just_executable()}} node-build
       fi
     fi
-    docker image inspect {{sensor_image}} >/dev/null 2>&1 || {{just_executable()}} sensor-build
+    if ! docker image inspect {{sensor_image}} >/dev/null 2>&1; then
+      {{just_executable()}} sensor-build
+    else
+      created=$(docker image inspect {{sensor_image}} --format '{{'{{'}}.Created{{'}}'}}')
+      if [ "$(stat -c %Y sensor.Dockerfile)" -gt "$(date -d "$created" +%s)" ]; then
+        echo "sensor.Dockerfile is newer than {{sensor_image}}; rebuilding..."
+        {{just_executable()}} sensor-build
+      fi
+    fi
     mkdir -p data/sensor-logs data/tier2-inbox
     clab dep -t {{tpl}}
     echo "lab is up: {{n_containers}} containers (16 OT devices + ot-switch + ot-fw + sensor), PLC sims running."
@@ -117,6 +125,17 @@ recon plc='plc-01' src='scada-1':
 policy-check:
     python3 policy_check.py
 
+# live switch/link realism: MTU/MSS, RSTP+BPDU mirrors, one-way sensor and
+# sticky-MAC port security. Narrow recipes repeat only the raw-frame checks.
+switch-check:
+    python3 switch_check.py
+
+sensor-oneway-check:
+    python3 switch_check.py --sensor-only
+
+port-security-check:
+    python3 switch_check.py --port-security-only
+
 # show the generated live nftables rules/counters and recent denied packets
 fw-log:
     docker exec clab-ot-anom-ot-fw sh -c 'nft list ruleset'
@@ -168,8 +187,11 @@ sim-all hours='0.5':
 # non-Modbus scada-1 OT traffic (SNMP/NTP/syslog/ICMP) into lab/data/ (per-node
 # pcaps in data/capture-<ts>/, merged fleet view in data/capture-<ts>.pcap)
 # and, when the sensor is up, a copy of its Zeek modbus_detailed.log for the
-# same window. featurize-pcap still yields the same Modbus windows because
-# tshark filters `-Y mbtcp`; background chatter is visible in the pcaps.
+# same window. The sensor's own pcap keeps the raw full SPAN stream (Modbus,
+# chatter and BPDUs) but is deliberately NOT merged: it duplicates every
+# mirrored Modbus request/response. featurize-pcap still yields the same
+# Modbus windows because tshark filters `-Y mbtcp`; background chatter is
+# visible in the pcaps.
 capture secs='30':
     #!/bin/sh
     set -e
@@ -188,6 +210,10 @@ capture secs='30':
     # yields one copy of each OT conversation.
     docker exec -d clab-ot-anom-scada-1 sh -c \
       'rm -f /tmp/capture.pcap; exec tcpdump -i eth1 -U -w /tmp/capture.pcap "not tcp port 502 and not (net 172.31.100.96/28 and (icmp or udp port 123))"'
+    # Keep the comprehensive raw SPAN view (including BPDUs) separate: merging
+    # it with endpoint pcaps would duplicate Modbus and change feature counts.
+    docker exec -d {{sensor}} sh -c \
+      'rm -f /tmp/sensor.pcap; exec tcpdump -i eth1 -U -w /tmp/sensor.pcap'
     sleep 1
     {{just_executable()}} pollers {{secs}}
     # Exercise the firewall deny -> NFLOG -> local4.warning syslog path once so
@@ -200,18 +226,21 @@ capture secs='30':
       docker exec "clab-ot-anom-$plc" sh -c 'kill $(pidof tcpdump) 2>/dev/null || true'
     done
     docker exec clab-ot-anom-scada-1 sh -c 'kill $(pidof tcpdump) 2>/dev/null || true'
+    docker exec {{sensor}} sh -c 'kill $(pidof tcpdump) 2>/dev/null || true'
     sleep 1
     for plc in {{plcs}}; do
       docker cp "clab-ot-anom-$plc:/tmp/capture.pcap" "$dir/$plc.pcap"
     done
     docker cp clab-ot-anom-scada-1:/tmp/capture.pcap "$dir/scada-1.pcap"
+    docker cp {{sensor}}:/tmp/sensor.pcap "$dir/sensor.pcap"
     if [ -f {{sensor_log}} ]; then
       cp {{sensor_log}} "$dir/sensor-modbus_detailed.log"
       echo "sensor log snapshot: $dir/sensor-modbus_detailed.log"
     fi
     if command -v mergecap >/dev/null 2>&1; then
-      mergecap -w "data/capture-$ts.pcap" "$dir"/*.pcap
+      mergecap -w "data/capture-$ts.pcap" "$dir"/plc-*.pcap "$dir/scada-1.pcap"
       echo "captured data/capture-$ts.pcap (merged fleet view) + per-PLC pcaps in $dir/"
+      echo "raw SPAN incl. BPDUs: $dir/sensor.pcap (intentionally not merged)"
       echo "featurize: just featurize-pcap data/capture-*.pcap data/windows-fleet.csv"
     else
       echo "captured per-PLC pcaps in $dir/ (mergecap not on PATH)"
@@ -243,6 +272,7 @@ check:
     python3 modbus/master.py --selftest
     python3 modbus/operator.py --selftest
     python3 dynamics_check.py --selftest
+    python3 switch_check.py --selftest
     python3 simulate.py --selftest
     python3 featurize.py --selftest
     python3 detect_kmeans.py --selftest
@@ -266,7 +296,7 @@ sensor-status:
     #!/bin/sh
     docker ps --filter name={{sensor}} --format "{{'{{'}}.Names{{'}}'}}: {{'{{'}}.Status{{'}}'}}"
     echo "zeek logs: $(docker exec {{sensor}} sh -c 'ls /var/log/zeek' 2>/dev/null | tr '\n' ' ')"
-    echo "SPAN: $(docker exec clab-ot-anom-ot-switch sh -c 'for d in /sys/class/net/eth*; do tc filter show dev ${d##*/} ingress 2>/dev/null; done | grep -c mirred' 2>/dev/null) endpoint ingress mirror filter(s), $(docker exec clab-ot-anom-ot-switch sh -c 'for d in /sys/class/net/eth*; do tc filter show dev ${d##*/} egress 2>/dev/null; done | grep -c mirred' 2>/dev/null) infra-IP egress mirror filter(s), $(docker exec clab-ot-anom-ot-switch sh -c 'bridge link 2>/dev/null | wc -l' 2>/dev/null) bridged ports"
+    echo "SPAN: $(docker exec clab-ot-anom-ot-switch sh -c 'for d in /sys/class/net/eth*; do tc filter show dev ${d##*/} ingress 2>/dev/null; done | grep -c mirred' 2>/dev/null) endpoint ingress mirror filter(s), $(docker exec clab-ot-anom-ot-switch sh -c 'for d in /sys/class/net/eth*; do tc filter show dev ${d##*/} egress 2>/dev/null; done | grep -c mirred' 2>/dev/null) infrastructure egress mirror filter(s) (4 IP + 1 BPDU per port), $(docker exec clab-ot-anom-ot-switch sh -c 'bridge link 2>/dev/null | wc -l' 2>/dev/null) bridged ports"
     if [ -f {{sensor_log}} ]; then
       echo "modbus_detailed.log: $(wc -l < {{sensor_log}}) lines, last: $(tail -1 {{sensor_log}} | cut -c1-120)"
     fi
