@@ -9,6 +9,7 @@ while [ -z "$mac" ]; do
     $1 ~ /^[[:xdigit:]][02468ace]:/ {print $1; exit}')
   [ -n "$mac" ] || sleep 0.05
 done
-nft add rule bridge ot_port_security prerouting   iifname "$port" ether saddr != "$mac" counter drop
+nft add rule bridge ot_port_security prerouting iifname "$port" \
+  ether saddr != "$mac" counter drop
 printf '%s\n' "$mac" > "/tmp/port-security-$port.mac"
 printf 'sticky MAC %s locked on %s\n' "$mac" "$port"

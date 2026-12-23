@@ -28,7 +28,6 @@ from gen_topology import (
 )
 
 LAB = Path(__file__).resolve().parent
-ETH_P_ALL = 0x0003
 
 # Injected on sensor:eth1. The switch-side AF_PACKET listener ignores outgoing
 # mirrored frames, so seeing this marker means the sensor really transmitted.
