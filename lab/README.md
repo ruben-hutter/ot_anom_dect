@@ -128,7 +128,32 @@ UDP/ICMP `conn.log` entries grow alongside `modbus_detailed.log`;
 are ignored).
 
 The traffic this fleet generates — multi-master, multi-PLC, read-mostly,
-fixed-period — is the "normal" baseline for anomaly detection.
+phase-anchored with modest jitter — is the "normal" baseline for anomaly
+detection. A voluntary reconnect is visible as a fresh TCP handshake (new
+source port and Zeek uid) followed by the same Modbus stream. A PLC restart is
+a request/response gap for every poller of that PLC, then fresh connections as
+service resumes; attempted connections during the outage create no Modbus
+request/response records.
+
+### Live traffic dynamics
+
+`DYNAMICS` and `MASTERS` in `gen_topology.py` own these distributions for both
+live scripts and `simulate.py`. Nominal scan deadlines advance by exactly the
+base period; zero-mean jitter and rare stalls never accumulate into drift.
+
+| behavior | distribution / default |
+|---|---|
+| hmi-1 / hmi-2 cycle jitter | uniform ±0.03 s |
+| scada-1 cycle jitter | uniform ±0.02 s |
+| historian-1 cycle jitter | uniform ±0.01 s (30 s period remains well below the 120 s idle timeout) |
+| benign stalls (every poller) | probability 0.01/cycle, extra uniform 0.15–0.75 s |
+| poller→PLC sessions | voluntary close/backoff (1–2 s)/reconnect after exponential 4 h MTBF per session; network failures use the same path |
+| PLC lifetime / outage | exponential 72 h MTBF, supervised cold start after 8 s downtime (`0` disables the server's restart timer); `just plc-restart` forces one on demand |
+| each operator console | independent Poisson setpoint walk, mean 600 s during 06:00–14:00 and 14:00–22:00 local time only; each write has FC4/FC3 read-back |
+
+Pollers run on demand (`just run` / `just capture`; their generator-derived
+dynamics flags are passed automatically). Operators run only via `just
+operators`; PLC sims and supervisors run from deploy until `just down`.
 
 ## The fleet
 
@@ -143,17 +168,18 @@ own PATH and checks the binary's setuid bit itself (the dev shell's
 
 | Nodes | What they run |
 |---|---|
-| `plc-01`…`plc-10` | `modbus/server.py`: Modbus/TCP PLC (unit id 1 only — other unit ids silently dropped, bound to the node's OT address, never reachable on mgmt, spec-correct function-code set and exceptions, `0x2B/0x0E` device identification, max 8 simultaneous clients, 120 s idle timeout, ~5 ms scan-cycle response delay) + a heated-loop process simulation with hysteresis thermostat. Each PLC gets its own profile (flags set by the generator's `exec` lines, which also auto-start the sims at deploy), plus the query-only NTP client. |
-| `hmi-1`, `hmi-2` | line HMIs (`modbus/master.py`): fixed-period scan loops, 2 s / 3 s, one fleet half each, plus NTP client. |
+| `plc-01`…`plc-10` | `modbus/server.py` under `modbus/supervise.sh`: Modbus/TCP PLC (unit id 1 only — other unit ids silently dropped, bound to the node's OT address, never reachable on mgmt, spec-correct function-code set and exceptions, `0x2B/0x0E` device identification, max 8 simultaneous clients, 120 s idle timeout, ~5 ms scan-cycle response delay) + a heated-loop process simulation with hysteresis thermostat. Each PLC gets its own profile and 72 h restart MTBF; the supervisor cold-starts it after an exit. Each also runs the query-only NTP client. |
+| `hmi-1`, `hmi-2` | line HMIs (`modbus/master.py`): phase-anchored scan loops, 2 s / 3 s with small jitter, rare stalls and session reconnects, one fleet half each, plus NTP client. |
 | `scada-1` | site SCADA (`modbus/master.py`): slower 5 s scan over **all** PLCs, checks setpoints more often. Also site time server (`chronyd -x`), syslog collector (`/var/log/ot-syslog.log`), SNMPv2c NMS poller and ICMP reachability monitor. |
 | `historian-1` | logging poller (`modbus/master.py`): slowest sweep (30 s), FC4 only — never reads setpoints, plus NTP client. |
-| `op-1`, `op-2` | operator consoles (`modbus/op.py`): rare single FC6 setpoint writes, on demand via `just sp`, plus NTP client. |
+| `op-1`, `op-2` | operator consoles (`modbus/op.py` manual; `modbus/operator.py` shift-hour Poisson setpoint writes + read-back), plus NTP client. |
 | `ot-switch` | managed OT data-plane switch (node image): `br0` with `vlan_filtering=1`, one access PVID per zone, three untagged access ports for `ot-fw`, and management SVI `br0.101` = `172.31.101.2/24` with `snmpd`. A `clsact` ingress `mirred` filter on each **endpoint** port plus four `src_ip` egress filters per endpoint port mirror to `eth20`/sensor (generated `switch/setup.sh`). Also runs the NTP client and syslog switch client. Firewall ports and the sensor port are not mirror sources. |
 | `ot-fw` | the only forwarding container (`ip_forward=1`): nftables stateful default-deny inter-zone firewall, generated explicit tcp/502 matrix + 17-rule NTP class, diagnostic ICMP echo, NFLOG-logged denied packets, no NAT; runs `snmpd`, the NTP client and the NFLOG → syslog deny forwarder. |
 | `sensor` | passive tap (`ot-anom-sensor:latest`): Zeek 7.2 + vendored `cisagov/icsnpp-modbus` + `conn`/`ntp`/`snmp`/`syslog` analyzers sniffing `eth20`'s mirror; no IP on the OT plane. JSON logs (`modbus_detailed.log`, `ntp.log`, `snmp.log`, `syslog.log`, `conn.log`, …) land in `data/sensor-logs/` on the host (`modbus_detailed.log` is what the detector tails). |
 
 Pollers run on demand (`just run` / `just capture` start them, they exit
-after the duration); the PLC sims run from deploy until `just down`.
+after the duration); operators run only on explicit `just operators`; the
+supervised PLC sims run from deploy until `just down`.
 
 ### PLC process profiles
 
@@ -229,7 +255,11 @@ with `just sensor-build`.
 |---|---|
 | `just up` | deploy all **19 containers** (16 OT devices + `ot-switch` + `ot-fw` + `sensor`), regenerating topology/policy and rebuilding a missing/stale node image; auto-start PLC sims + Zeek |
 | `just hello` | smoke test **every PLC**: operator FC6 setpoint write + FC4/FC3 read-back via `op-1` |
-| `just run [secs=30]` | start all 4 pollers for `secs`, then show excerpts across the fleet |
+| `just run [secs=30]` | start all 4 pollers with generator-owned jitter/stall/reconnect flags for `secs`, then show excerpts; does not start operators |
+| `just operators [secs=0]` | start independent shift-hour Poisson operators on both op consoles (`0` runs until stopped) |
+| `just operators-stop` | stop both shift-hour operator processes |
+| `just plc-restart [plc=plc-01] [downtime=8]` | kill one PLC child; its supervisor waits then cold-starts the original process profile/setpoint |
+| `just dynamics-check` | ~90 s accelerated live test: jitter/stall IAT, fresh reconnect uid/source port, and PLC outage/recovery; non-zero on failure |
 | `just sp [tenths=250] [plc=plc-01] [op=op-1]` | operator writes the setpoint, e.g. `just sp 300 plc-07 op-2` |
 | `just recon [plc=plc-01] [src=scada-1]` | live raw-frame Modbus scanner from `src`: `0x2B` device-id probe, FC 0x07/0x0B/0x11/0x16/0x17/0x18, FC 08 echo/sub-function, unit-id sweep (0, 1, 2, 255), out-of-range read and over-long write (from a non-writer source such as the default `scada-1` the over-long write shows the write-policy exception 0x01, from `op-1`/`op-2` the quantity check 0x03; FC 0x04 quantity 126 shows 0x03 on every source); prints what came back and exits non-zero on any mismatch |
 | `just policy-check` | live full allow matrix + representative inter-zone drops/counters + PLC refusals, write exception 0x01 and PLC wire behaviour (device id without `pymodbus`, FC set exceptions, FC08 echo, unit-id drop, 0x03/0x02 cases, connection #9 refused) + P0 management isolation + sensor exactly-once + NTP/SNMP allow/deny + firewall-drop syslog + switch link-up syslog checks; non-zero on any failure |
@@ -251,7 +281,7 @@ with `just sensor-build`.
 | `just detect-replay <log> [inbox]` | push a whole sensor log through the detector at once (offline) |
 | `just inject-flood [secs=120] [plc] [op]` | inject an anomaly: unauthorized FC6 setpoint writes every 2 s |
 | `just inbox` | list the incident bundles (detector scores, bundle size) |
-| `just sim-all [hours=0.5]` | **offline**: all 8 scenarios + per-scenario `windows.csv` + feature comparison table |
+| `just sim-all [hours=0.5]` | **offline**: all 9 scenarios + per-scenario `windows.csv` + feature comparison table |
 | `just benchmark [hours-train=12] [hours-normal-eval=4] [recovery-min=60] [seed=42]` | **offline**: continuous 24 h timeline scored by all three detectors → single report `reports/benchmark.md` + 2 figures |
 
 ## Traffic profile = "normal" baseline
@@ -262,35 +292,52 @@ three axes: **multiple masters** (4 pollers with different intervals and
 target lists), **multiple PLCs** (10 different process dynamics), and **scan
 bursts** (each poller walks its target list one FC4 per cycle, plus the FC3
 setpoint check every Nth cycle — so a master's requests arrive in short
-bursts once per scan period). Rare operator FC6 writes round it off.
+bursts once per scan period). Rare shift-hour operator FC6 writes round it off.
 
-Measured on a real 75 s fleet capture (`just capture 75`, full 60 s windows),
-next to the offline simulator's fleet-shaped `normal` (`just sim-all 2`):
+### Measured live vs. sim dynamics
 
-| feature | old 1-PLC lab | fleet, merged pcap | fleet, per-PLC pcap | sim normal (fleet-shaped) |
-|---|---|---|---|---|
-| `n_req` / window | ≈ 32 | ≈ 365 | ≈ 50–82 | ≈ 436 |
-| `n_masters` | 1 | 4 | 3–4 | ≈ 4.1 |
-| `n_write_fc` | ≈ 0 | ≈ 0 | ≈ 0 | ≈ 0.1 |
-| `poll_gap_mean_s` | ≈ 1.8 | ≈ 0.4–0.5 | ≈ 1.2–1.6 | ≈ 0.46 |
-| `poll_gap_cv` | ≈ 0.33 | ≈ 2.7–3.9 | ≈ 1.4–2.3 | ≈ 3.8 |
+After P4, a **23 min 29 s Zeek capture** (2026-12-23, all four pollers and both
+shift operators) was compared with `python3 simulate.py --hours 1 --scenario
+normal` (seed 42). Live FC4 requests are deduplicated by Zeek uid + Modbus
+transaction id because an occasional unmatched response flush otherwise
+repeats the request timestamp. IAT statistics below use consecutive requests
+on each hmi-1→PLC pair (population SD):
 
-Why the gap stats differ: the pinned `poll_gap_*` definition pools
-consecutive FC3/FC4 read requests **per master** — with multi-target
-masters, that pool includes the near-zero gaps *between* targets inside one
-scan burst, not just the between-cycles heartbeat. (The same effect already
-existed in the 1-PLC lab from the FC3-after-FC4 pooling; the scan bursts
-amplify it.) The heartbeat is still exactly fixed-period — it's just pooled
-differently. The offline simulator reproduces this shape, so sim normal now
-lands in the same ballpark as fleet captures (rightmost column) — good
-enough to smoke-test detectors offline; for published numbers, train and
+| pair | live requests | live mean / SD (s) | sim requests | sim mean / SD (s) |
+|---|---:|---:|---:|---:|
+| hmi-1→plc-01 | 704 | 2.000006 / 0.059486 | 1800 | 1.999993 / 0.073730 |
+| hmi-1→plc-02 | 704 | 2.000007 / 0.059681 | 1800 | 1.999993 / 0.073820 |
+| hmi-1→plc-03 | 704 | 2.000005 / 0.059841 | 1800 | 1.999992 / 0.073830 |
+| hmi-1→plc-04 | 704 | 2.000005 / 0.060063 | 1800 | 1.999992 / 0.073910 |
+| hmi-1→plc-05 | 704 | 2.000008 / 0.060238 | 1800 | 1.999996 / 0.073909 |
+
+A **stall** here is an IAT of at least 2.15 s and below 3.5 s; a
+**reconnect-like gap** is at least 3.5 s (there was no forced restart in this
+sample). Pooling hmi-1's five pairs gives **25/3515 = 0.711%** stalls live
+versus **75/8995 = 0.834%** in sim. Both samples had **zero** natural
+reconnect-like gaps: with a four-hour per-session MTBF, zero is unsurprising
+and is not evidence that reconnects cannot occur. The accelerated `just
+dynamics-check` shortens that MTBF and verifies the resulting new uid/source
+port directly. Means, variability, and stall rates now agree statistically;
+the perfect 2.000 s teeth are gone.
+
+The distributions still are not identical: live captures include kernel
+scheduling and real bridge/firewall/PLC response noise, and two random draws
+need not have the same SD. The simulator intentionally emits no TCP
+handshake, ARP, NTP/SNMP/syslog/ICMP, or partial Zeek rows; it models a
+reconnect solely as missing Modbus reads. The pinned `poll_gap_*` detector
+features also pool the near-zero gaps between targets inside a scan burst,
+not just these per-pair heartbeats. For published detector numbers, train and
 validate on real captures.
 
 `data/` is gitignored — captures and generated datasets never get committed.
 
 ## Offline data pipeline: simulator, scenarios, featurizer
 
-`simulate.py` and `featurize.py` run on the host (no lab, no docker).
+`simulate.py` and `featurize.py` run on the host (no lab, no docker). The
+simulated `plc-restart` scenario forces plc-03 down for 8 s at the scenario
+midpoint, removing that PLC's Modbus events from every assigned poller; it does
+not invent a synthetic Modbus PDU for the TCP reconnect.
 They produce/consume the **pinned data contract** shared by all three
 detectors (`detect_kmeans.py`, `detect_iforest.py`, `detect_ewma.py`) and by
 the live sensor daemon (`sensor/detector.py`):
@@ -318,14 +365,16 @@ distinct addresses written.
 
 ### `simulate.py` — offline traffic simulator
 
-Mimics the **deployed fleet's** traffic shape (poller table from
-`gen_topology.py`, which it imports): the 4 pollers run fixed-period scan
-loops over their target lists — one FC4 `ir[0..1]` read per PLC per cycle
-plus an FC3 `hr[0]` check on every target of the Nth cycle (hmi-1 2 s,
-hmi-2 3 s, scada-1 5 s, historian-1 30 s FC4-only), requests inside a burst
-fire at sub-10 ms gaps and the poller sleeps out the rest of its cycle, like
-`modbus/master.py`. Rare operator FC6 setpoint writes (~1 per 10 min, from
-an op console IP, with an op.py-style FC4/FC3 read-back) round it off.
+Mimics the **deployed fleet's** traffic shape and imports the generator's
+poller jitter/stalls/session MTBF, PLC restart distribution/downtime, and
+operator shifts. The 4 pollers run phase-anchored scan loops over their target
+lists—one FC4 `ir[0..1]` read per PLC per cycle plus an FC3 `hr[0]` check on
+every target of the Nth cycle (hmi-1 2 s, hmi-2 3 s, scada-1 5 s, historian-1
+30 s FC4-only). Small intra-burst delays mirror live request latency. A
+poller→PLC reconnect is one missing request cycle; a PLC outage removes every
+request to that PLC while it is down. Two independent operator streams emit
+shift-hour FC6 setpoint writes with op.py-style FC4/FC3 read-back, never
+background writes at night.
 Poller/PLC IPs are synthetic but distinct per node (features only care about
 distinctness); register values come from per-PLC heated-loop process sims
 using the fleet's profiles (same formula as `modbus/server.py`).
@@ -340,7 +389,7 @@ multiple episodes continuously without poller phase resets across boundaries:
 
 | Scenario | Traffic | Primary signal |
 |---|---|---|
-| `normal` | fleet scan-loop baseline + mild jitter (±80 ms, 1% hiccups) + rare transient exceptions (~0.2/min) + rare FC6 writes (~1/10 min) | — |
+| `normal` | fleet scan-loop baseline + per-poller jitter/stalls, rare reconnects and PLC restarts + transient exceptions (~0.2/min) + shift-hour FC6 writes (mean 10 min/console) | — |
 | `poll-storm` | `hmi-1` scan rate ×1.6 (2.0 s → 1.25 s, +21% fleet load) | `n_req` ↑, `poll_gap_mean_s` ↓ |
 | `write-flood` | unauthorized FC6 setpoint writes (~3/min) across addresses 0–2 | `n_write_fc` ↑, `n_unique_write_addr` ↑ |
 | `off-schedule` | `historian-1` drops its 30 s sweep for irregular 1–5 s polling (same request budget) | `poll_gap_cv` ↓ (30 s sweep leaves pool) |
@@ -348,6 +397,7 @@ multiple episodes continuously without poller phase resets across boundaries:
 | `exception-storm` | address/FC recon probes (~4.3/min: invalid register reads + FC8/FC43) | `n_except` ↑, `n_other_fc` ↑ |
 | `timing-drift` | gradual zero-mean HMI jitter ramp (0 → ±1.2 s) + creeping exceptions (mean rate unchanged) | slow drift in `poll_gap_cv` & `n_except` |
 | `recon` | `just recon`-style sweep: one master (`scada-1`) probes every PLC in turn for ~3 s, repeating across the episode (2B/0E device id, FC 0x07/0x0B/0x11/0x16/0x17/0x18, FC 08 echo/other, unit-id sweep 0/1/2/255, out-of-range read, over-long write, unknown FC) | `n_except` ↑, `n_other_fc` ↑ |
+| `plc-restart` | plc-03 cold restarts once at the scenario midpoint (8 s gap for every assigned poller) on top of normal fleet traffic | short local `n_req` / availability dip |
 
 ### Passive sensor (Zeek + icsnpp-modbus) and the live Tier-1 detector
 

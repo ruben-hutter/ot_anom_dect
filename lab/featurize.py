@@ -571,7 +571,7 @@ def selftest() -> None:
         rows = build_windows([flag_pairs(e) for e in sim], WINDOW_S)
         # fleet-shaped normal: 4 poller masters, ~440 requests/window,
         # burst-pooled gaps (mean < 1 s, cv > 2), no exceptions,
-        # ~1 operator write in 10 min
+        # shift-gated operator writes (this fixture starts before 06:00)
         full = rows[1]  # rows[0] is the partial head window
         assert 350 < full["n_req"] < 550, full
         assert full["n_masters"] in (4, 5) and full["n_except"] <= 2, full
@@ -589,6 +589,19 @@ def selftest() -> None:
         assert set(rfull) == set(HEADER), rfull
         assert all(rfull[k] is not None for k in
                    ("n_req", "n_resp", "n_except", "n_other_fc")), rfull
+
+        # plc-restart scenario round-trip: exact same event/window contracts,
+        # with an availability gap rather than a new event kind.
+        restart = simulate.generate_events(_random.Random(1), 10 / 60,
+                                            "plc-restart", simulate.DEFAULT_START_TS)
+        restart_rows = build_windows([flag_pairs(e) for e in restart], WINDOW_S)
+        assert restart_rows and set(restart_rows[1]) == set(HEADER)
+        assert all(row["n_other_fc"] == 0 for row in restart_rows)
+        mid = simulate.DEFAULT_START_TS + 300
+        assert not any(mid <= e["ts"] < mid + simulate.DYNAMICS["plc_downtime_s"]
+                       and e["dst"] == simulate.PLC_IPS["plc-03"]
+                       and e["src"] in simulate.MASTER_IPS.values()
+                       for e in restart)
 
         # ---- zeek path: JSON + TSV modbus_detailed.log, and a round trip
         # through the real icsnpp scripts when zeek is on PATH ----

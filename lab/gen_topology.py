@@ -78,14 +78,37 @@ PLCS: dict[str, dict] = {
     "plc-10": dict(ambient=170, sp=200, heat_gain=2, loss=0.05, hysteresis=5, noise=1, tick=0.5, registers=400),   # struggling freezer
 }
 
-# --- pollers (master.py): scan period s, FC3 setpoint check every Nth cycle ---
+# --- Traffic dynamics shared by the live lab and simulate.py ----------------
+# Times are seconds; shifts use each node's local wall clock. The restart MTBF
+# is deliberately long for demos; `just plc-restart` provides an on-demand one.
+DYNAMICS = {
+    "stall_range_s": (0.15, 0.75),
+    "plc_restart_mtbf_s": 72 * 3600.0,
+    "plc_downtime_s": 8.0,
+    "operator_shift_windows": (("06:00", "14:00"), ("14:00", "22:00")),
+    "operator_write_mean_s": 600.0,  # per console, so two independent streams
+    "sp_min": 180,
+    "sp_max": 350,
+    "sp_step": 40,
+}
+
+# --- pollers (master.py): period, reads, jitter, stalls and session MTBF ----
+SESSION_MTBF_S = 4 * 3600.0
 MASTERS: dict[str, dict] = {
-    "hmi-1": dict(interval=2.0, fc3_every=10,
+    "hmi-1": dict(interval=2.0, fc3_every=10, jitter_s=0.03,
+                  stall_p=0.01, stall_range_s=DYNAMICS["stall_range_s"],
+                  mtbf_s=SESSION_MTBF_S,
                   targets=["plc-01", "plc-02", "plc-03", "plc-04", "plc-05"]),
-    "hmi-2": dict(interval=3.0, fc3_every=10,
+    "hmi-2": dict(interval=3.0, fc3_every=10, jitter_s=0.03,
+                  stall_p=0.01, stall_range_s=DYNAMICS["stall_range_s"],
+                  mtbf_s=SESSION_MTBF_S,
                   targets=["plc-06", "plc-07", "plc-08", "plc-09", "plc-10"]),
-    "scada-1": dict(interval=5.0, fc3_every=5, targets=list(PLCS)),
-    "historian-1": dict(interval=30.0, fc3_every=0, targets=list(PLCS)),
+    "scada-1": dict(interval=5.0, fc3_every=5, jitter_s=0.02,
+                    stall_p=0.01, stall_range_s=DYNAMICS["stall_range_s"],
+                    mtbf_s=SESSION_MTBF_S, targets=list(PLCS)),
+    "historian-1": dict(interval=30.0, fc3_every=0, jitter_s=0.01,
+                        stall_p=0.01, stall_range_s=DYNAMICS["stall_range_s"],
+                        mtbf_s=SESSION_MTBF_S, targets=list(PLCS)),
 }
 
 OPS = ["op-1", "op-2"]
@@ -271,8 +294,31 @@ def endpoint_binds(name: str) -> list[str]:
     return binds
 
 
+def shift_windows_arg() -> str:
+    """CLI representation shared by operator launchers and the simulator."""
+    return ",".join(f"{start}-{end}"
+                     for start, end in DYNAMICS["operator_shift_windows"])
+
+
+def master_launch_fields(name: str, m: dict) -> list[str]:
+    """Pipe-delimited fields consumed by the justfile poller loop."""
+    stall_min, stall_max = m["stall_range_s"]
+    return [name, f"{m['interval']:g}", ",".join(m["targets"]),
+            str(m["fc3_every"]), f"{m['jitter_s']:g}", f"{m['stall_p']:g}",
+            f"{stall_min:g}", f"{stall_max:g}", f"{m['mtbf_s']:g}"]
+
+
+def operator_args() -> str:
+    """Shift/setpoint flags passed to both independent operator consoles."""
+    return (f"--targets {','.join(PLCS)}"
+            f" --write-mean {DYNAMICS['operator_write_mean_s']:g}"
+            f" --shift-windows {shift_windows_arg()}"
+            f" --sp-min {DYNAMICS['sp_min']} --sp-max {DYNAMICS['sp_max']}"
+            f" --sp-step {DYNAMICS['sp_step']}")
+
+
 def server_cmd(name: str) -> str:
-    """Auto-start one PLC with its process and device-level security policy."""
+    """Auto-start one supervised PLC with process and device-level policy."""
     p = PLCS[name]
     modbus = (
         f"python3 /opt/modbus/server.py --name {name} --bind {ot_ip(name)}"
@@ -285,11 +331,14 @@ def server_cmd(name: str) -> str:
         f" --unit {PLC_UNIT_ID} --max-clients {PLC_MAX_CLIENTS}"
         f" --idle-timeout {PLC_IDLE_TIMEOUT}"
         f" --response-delay {PLC_RESPONSE_DELAY_MS}"
+        f" --restart-mtbf {DYNAMICS['plc_restart_mtbf_s']:g}"
     )
+    supervised = (f"sh /opt/modbus/supervise.sh {DYNAMICS['plc_downtime_s']:g} "
+                  + modbus)
     return " && ".join([
         ot_node_cmd(name),
         start_bg("ntp-client", f"{ot_ip(NTP_SERVER)} {ot_ip(name)}", "ntp-client"),
-        f"({modbus} >/tmp/modbus-server.log 2>&1 &)",
+        f"({supervised} >/tmp/modbus-server.log 2>&1 &)",
         "echo plc-ready",
     ])
 
@@ -526,7 +575,8 @@ def emit_yaml() -> str:
             "historian" if name.startswith("historian") else "HMI")
         lines += [
             f"    # {node_zone(name)}-zone {role}: every {m['interval']:g}s over "
-            f"{len(m['targets'])} PLCs (generator: MASTERS['{name}'])",
+            f"{len(m['targets'])} PLCs, jitter +/-{m['jitter_s']:g}s, "
+            f"session MTBF {m['mtbf_s']:g}s",
             f"    {name}:",
             "      kind: linux",
             f"      image: {IMAGE}",
@@ -537,7 +587,7 @@ def emit_yaml() -> str:
         ]
     for name in OPS:
         lines += [
-            "    # operators-zone console (op.py on demand, `just sp`)",
+            "    # operators-zone console (op.py on demand, operator.py by shift)",
             f"    {name}:",
             "      kind: linux",
             f"      image: {IMAGE}",
@@ -769,8 +819,35 @@ def selftest() -> int:
         check(f" --unit {PLC_UNIT_ID} " in cmd
               and f" --max-clients {PLC_MAX_CLIENTS} " in cmd
               and f" --idle-timeout {PLC_IDLE_TIMEOUT} " in cmd
-              and f" --response-delay {PLC_RESPONSE_DELAY_MS}" in cmd,
+              and f" --response-delay {PLC_RESPONSE_DELAY_MS} " in cmd,
               f"{plc} exec line carries unit/max-clients/idle-timeout/response-delay")
+        check(cmd.count("sh /opt/modbus/supervise.sh") == 1
+              and f"supervise.sh {DYNAMICS['plc_downtime_s']:g} python3" in cmd
+              and f"--restart-mtbf {DYNAMICS['plc_restart_mtbf_s']:g}" in cmd,
+              f"{plc} supervisor carries restart MTBF and downtime")
+    justfile = Path(__file__).with_name("justfile").read_text()
+    forwarded = ("fc3_every", "jitter", "stall_p", "stall_min", "stall_max", "mtbf")
+    flags = ("fc3-every", "jitter", "stall-p", "stall-min", "stall-max", "mtbf")
+    check(all(f"--{flag} '${var}'" in justfile
+              for flag, var in zip(flags, forwarded)),
+          "justfile forwards every emitted dynamics field to every poller")
+    for name, m in MASTERS.items():
+        stall_min, stall_max = m["stall_range_s"]
+        check(master_launch_fields(name, m)[3:] == [
+                  str(m["fc3_every"]), f"{m['jitter_s']:g}", f"{m['stall_p']:g}",
+                  f"{stall_min:g}", f"{stall_max:g}", f"{m['mtbf_s']:g}"],
+              f"{name} launch carries all generator-owned dynamics flags")
+    check("--write-mean 600" in operator_args()
+          and shift_windows_arg() == "06:00-14:00,14:00-22:00",
+          "operator launch carries write mean and both shift windows")
+    # As a script this module is __main__, while simulate imports gen_topology;
+    # compare values because Python loads those as two module objects.
+    check(simulate.DYNAMICS == DYNAMICS
+          and simulate.REQ_DELAY == (0.001, 0.008)
+          and all(simulate.MASTERS[name][key] == m[key]
+                  for name, m in MASTERS.items()
+                  for key in ("jitter_s", "stall_p", "stall_range_s", "mtbf_s")),
+          "simulate.py imports the generator's dynamics without local copies")
 
     check(yaml.count("    - endpoints:") == len(OT_DEVICES) + len(ZONES) + 1,
           "topology wires 16 endpoints + 3 ot-fw interfaces + sensor (20 links)")
@@ -799,7 +876,9 @@ def main() -> None:
                     help="write nftables rules here (default: fw/nftables.conf beside --out)")
     ap.add_argument("--names", choices=KINDS, help="print node names of a kind")
     ap.add_argument("--masters", action="store_true",
-                    help="print name|interval|targets lines (justfile poller loops)")
+                    help="print poller launch fields for the justfile")
+    ap.add_argument("--operator-args", action="store_true",
+                    help="print shared operator.py flags from DYNAMICS")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
@@ -809,7 +888,9 @@ def main() -> None:
         print(" ".join(KINDS[args.names]))
     for name, m in MASTERS.items():
         if args.masters:
-            print(f"{name}|{m['interval']:g}|{','.join(m['targets'])}")
+            print("|".join(master_launch_fields(name, m)))
+    if args.operator_args:
+        print(operator_args())
     if args.out:
         out = Path(args.out)
         base = out.parent

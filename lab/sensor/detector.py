@@ -617,9 +617,14 @@ class Detector:
 
 def selftest() -> None:
     import simulate
+    from unittest.mock import patch
 
     print("=== detector selftest: replay + escalation (simulated fleet -> zeek log) ===")
-    with tempfile.TemporaryDirectory() as td:
+    # These controlled fixtures isolate write floods from unrelated random PLC
+    # outages. The dedicated plc-restart scenario and live checks cover restart
+    # escalation separately; no detector settings change here.
+    with tempfile.TemporaryDirectory() as td, patch.dict(
+            simulate.DYNAMICS, {"plc_restart_mtbf_s": 0.0}):
         tmp = Path(td)
         t0 = simulate.DEFAULT_START_TS
         normal = simulate.generate_events(random.Random(1), 12 / 60, "normal", t0)

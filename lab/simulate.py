@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Offline fleet-shaped Modbus/TCP traffic simulator -> events.jsonl.
 
-No docker/networking: the 4 pollers from gen_topology.py run fixed-period
+No docker/networking: the 4 pollers from gen_topology.py run phase-anchored
 scan loops over their target lists (one FC4 read per PLC per cycle, FC3
-setpoint check every Nth cycle, sub-10 ms gaps inside a burst), rare operator
-FC6 writes and rare transient exceptions round it off, register values come
+setpoint check every Nth cycle, sub-10 ms gaps inside a burst), with shared
+jitter/stall/reconnect/PLC-restart parameters and shift-gated operator writes.
+Rare transient exceptions round it off; register values come
 from per-PLC heated-loop process sims; poller/PLC IPs are synthetic but
-distinct per node. Deterministic per --seed. Supports single-scenario runs
+distinct per node. Two independent op-console streams use the generator's
+mean and local-time shift windows. Deterministic per --seed. Supports single-scenario runs
 (--scenario) and multi-episode continuous timelines (generate_timeline) with
 no poller phase resets across episode boundaries.
 
@@ -21,9 +23,10 @@ import random
 import sys
 import tempfile
 from collections import defaultdict
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from gen_topology import MASTERS, OT_SUBNET, PLCS, ZONES, node_zone
+from gen_topology import DYNAMICS, MASTERS, OPS, OT_SUBNET, PLCS, ZONES, node_zone
 
 # --- "wire" identity (mirrors gen_topology.py's three OT zones) ------------
 SUBNET = OT_SUBNET       # field/PLC subnet (mgmt plane is 172.27.100)
@@ -33,22 +36,21 @@ MASTER_IPS = {
     for name in MASTERS
 }
 PLC_IPS = {name: f"{SUBNET}.{101 + i}" for i, name in enumerate(PLCS)}
-OP_IP = f"{ZONES['operators']['prefix']}.31"  # operator console: FC6 write source
+OP_IPS = {name: f"{ZONES[node_zone(name)]['prefix']}.{31 + i}"
+          for i, name in enumerate(OPS)}
+OP_IP = OP_IPS["op-1"]  # compatibility: flood/manual actions use first console
 ROGUE_IP = f"{SUBNET}.99"   # field-zone rogue master, rogue-master scenario only
 UNIT_ID = 1                 # every PLC serves unit id 1 (lab/modbus/server.py)
 
 # --- process simulation (per-PLC profiles come from gen_topology.PLCS) ------
-SP_MIN, SP_MAX = 180, 350   # plausible operator setpoint band, tenths °C
-SP_STEP = 40                # max setpoint change per operator action, tenths °C
-SP_DEFAULT = 250            # start of the operator setpoint walk
+SP_MIN = DYNAMICS["sp_min"]
+SP_MAX = DYNAMICS["sp_max"]
+SP_STEP = DYNAMICS["sp_step"]
+SP_DEFAULT = sum(p["sp"] for p in PLCS.values()) // len(PLCS)
 
 # --- baseline traffic-shape constants ---------------------------------------
 REQ_DELAY = (0.001, 0.008)      # gap between requests inside one scan burst, s
-PACING_JITTER = 0.08            # ± s of scheduling/RTT jitter on fixed periods
-STALL_P = 0.01                  # rare benign cycle hiccup (PLC busy / switch)
-STALL_RANGE = (0.15, 0.75)      # extra delay on a benign hiccup, s
 FC3_DELAY = (0.001, 0.01)       # FC3 fires just after the FC4 of the same target
-WRITE_MEAN_S = 600.0            # operator acts ~1 per 10 min
 EXCEPT_P_NORMAL = 0.0005        # rare transient PLC busy/timeout (~0.22/min)
 
 # --- anomaly scenario parameters (moderate, realistic OT incidents) ---------
@@ -65,6 +67,8 @@ PROBE_MEAN_S = 14.0             # recon/exception burst (~4.3 probes/min)
 PROBE_BAD_ADDRS = (999, 1024, 2048, 4096)
 DRIFT_MAX_JITTER_S = 1.2        # timing-drift: ± s zero-mean jitter at end of ramp
 DRIFT_MAX_EXCEPT_P = 0.0035     # timing-drift: rising exception rate at end of ramp
+
+RESTART_SCENARIO_PLC = "plc-03"  # one forced mid-episode cold restart
 
 RECON_SRC_MASTER = "scada-1"    # one master sweeps every PLC like `just recon`
 RECON_DWELL_S = 3.0             # a few seconds probing each PLC in turn
@@ -97,10 +101,46 @@ SCENARIOS = [
     "exception-storm",
     "timing-drift",
     "recon",
+    "plc-restart",
 ]
 
 EVENT_KEYS = ["ts", "src", "dst", "unit_id", "fc", "addr", "count", "values", "exception"]
 DEFAULT_START_TS = 1765000020.0  # exact 60 s window boundary for clean alignment
+
+
+def _shift_seconds(windows=DYNAMICS["operator_shift_windows"]):
+    for start, end in windows:
+        sh, sm = (int(v) for v in start.split(":"))
+        eh, em = (int(v) for v in end.split(":"))
+        yield (sh * 60 + sm) * 60, (eh * 60 + em) * 60
+
+
+def in_operator_shift(ts: float) -> bool:
+    local = datetime.fromtimestamp(ts)
+    second = (local.hour * 60 + local.minute) * 60 + local.second
+    return any(start <= second < end for start, end in _shift_seconds())
+
+
+def next_operator_shift(ts: float) -> float:
+    midnight = datetime.fromtimestamp(ts).replace(hour=0, minute=0,
+                                                  second=0, microsecond=0)
+    candidates = []
+    for days in (0, 1, 2):
+        for start, _end in DYNAMICS["operator_shift_windows"]:
+            hour, minute = (int(v) for v in start.split(":"))
+            candidate = (midnight + timedelta(days=days, hours=hour,
+                                              minutes=minute)).timestamp()
+            if candidate > ts:
+                candidates.append(candidate)
+    return min(candidates)
+
+
+def cycle_offset(rng: random.Random, m: dict) -> float:
+    """Per-cycle zero-mean jitter plus an independent rare positive stall."""
+    offset = rng.uniform(-m["jitter_s"], m["jitter_s"])
+    if rng.random() < m["stall_p"]:
+        offset += rng.uniform(*m["stall_range_s"])
+    return offset
 
 
 class Process:
@@ -191,29 +231,38 @@ def generate_timeline(rng: random.Random, segments: list[tuple[str, float]],
         return spans[-1]
 
     # -- 1. operator writes (normal background everywhere + write-flood overlays) --
-    writes: list[tuple[float, str, int, int, bool]] = []  # (ts, plc, addr, sp, is_flood)
-    sp_val = SP_DEFAULT
-    t = t0 + rng.expovariate(1 / WRITE_MEAN_S)
-    while t < t_end:
-        if active_span(t)["scenario"] != "write-flood":
-            plc = rng.choice(plc_names)
-            sp_val = max(SP_MIN, min(SP_MAX, sp_val + rng.randint(-SP_STEP, SP_STEP)))
-            writes.append((t, plc, 0, sp_val, False))
-        t += rng.expovariate(1 / WRITE_MEAN_S)
+    writes: list[tuple[float, str, str, int, int, bool]] = []
+    # (ts, operator src, plc, addr, sp, is_flood). Each console is an independent
+    # Poisson stream, active only inside its local-time shifts.
+    write_mean = DYNAMICS["operator_write_mean_s"]
+    for op in OPS:
+        sp_val = SP_DEFAULT
+        t = t0 + rng.expovariate(1 / write_mean)
+        while t < t_end:
+            if not in_operator_shift(t):
+                t = next_operator_shift(t) + rng.expovariate(1 / write_mean)
+                continue
+            if active_span(t)["scenario"] != "write-flood":
+                plc = rng.choice(plc_names)
+                sp_val = max(SP_MIN, min(SP_MAX,
+                               sp_val + rng.randint(-SP_STEP, SP_STEP)))
+                writes.append((t, OP_IPS[op], plc, 0, sp_val, False))
+            t += rng.expovariate(1 / write_mean)
     for sp in spans:
         if sp["scenario"] != "write-flood":
             continue
+        sp_val = SP_DEFAULT
         t = sp["t_start"] + rng.expovariate(1 / WRITE_MEAN_S_FLOOD)
         while t < sp["t_end"]:
             plc = rng.choice(plc_names)
             sp_val = max(SP_MIN, min(SP_MAX, sp_val + rng.randint(-SP_STEP, SP_STEP)))
-            writes.append((t, plc, rng.choice(WRITE_FLOOD_ADDRS), sp_val, True))
+            writes.append((t, OP_IP, plc, rng.choice(WRITE_FLOOD_ADDRS), sp_val, True))
             t += rng.expovariate(1 / WRITE_MEAN_S_FLOOD)
     writes.sort(key=lambda w: w[0])
 
     # -- 2. continuous per-PLC process timelines --
     writes_by_plc: dict[str, dict[int, int]] = {plc: {} for plc in PLCS}
-    for wt, plc, addr, wsp, _flood in writes:
+    for wt, _src, plc, addr, wsp, _flood in writes:
         if addr == 0:
             idx = int((wt - t0) / PLCS[plc]["tick"])
             writes_by_plc[plc][idx] = wsp
@@ -224,7 +273,28 @@ def generate_timeline(rng: random.Random, segments: list[tuple[str, float]],
         k = max(0, min(int((ts - t0) / step), len(timelines[plc]) - 1))
         return timelines[plc][k]
 
-    # -- 3. continuous fleet poll loops --
+    # -- 3. PLC availability and continuous fleet poll loops --
+    # Natural restarts are rare; plc-restart additionally forces plc-03 down at
+    # the segment midpoint. Connection attempts while down emit no Modbus event.
+    restart_mtbf = DYNAMICS["plc_restart_mtbf_s"]
+    downtime = DYNAMICS["plc_downtime_s"]
+    outages: dict[str, list[tuple[float, float]]] = {plc: [] for plc in PLCS}
+    if restart_mtbf > 0:
+        for plc in PLCS:
+            t = t0 + rng.expovariate(1 / restart_mtbf)
+            while t < t_end:
+                outages[plc].append((t, t + downtime))
+                t += rng.expovariate(1 / restart_mtbf)
+    for sp in spans:
+        if sp["scenario"] == "plc-restart":
+            start = (sp["t_start"] + sp["t_end"]) / 2
+            outages[RESTART_SCENARIO_PLC].append((start, start + downtime))
+    for intervals in outages.values():
+        intervals.sort()
+
+    def unavailable(plc: str, ts: float) -> bool:
+        return any(start <= ts < end for start, end in outages[plc])
+
     events: list[dict] = []
 
     def read_fc4(ts: float, src: str, plc: str) -> None:
@@ -240,6 +310,10 @@ def generate_timeline(rng: random.Random, segments: list[tuple[str, float]],
         base_period = m["interval"]
         targets = m["targets"]
         t_burst = t0 + rng.uniform(0, base_period)
+        nominal_burst = t_burst  # phase anchor; jitter never accumulates here
+        reconnect_at = {plc: (t0 + rng.expovariate(1 / m["mtbf_s"])
+                              if m["mtbf_s"] > 0 else float("inf"))
+                        for plc in targets}
         cycle = 0
         off_idx = 0
         while t_burst < t_end:
@@ -248,15 +322,30 @@ def generate_timeline(rng: random.Random, segments: list[tuple[str, float]],
             if scn == "off-schedule" and name == OFF_SCHEDULE_POLLER:
                 # free-run one target at a time during off-schedule; resume
                 # normal sweep smoothly once the episode ends
-                read_fc4(t_burst, src, targets[off_idx % len(targets)])
+                plc = targets[off_idx % len(targets)]
+                if not unavailable(plc, t_burst):
+                    if t_burst >= reconnect_at[plc]:
+                        reconnect_at[plc] = t_burst + rng.expovariate(1 / m["mtbf_s"])
+                    else:
+                        read_fc4(t_burst, src, plc)
                 off_idx += 1
                 t_burst += rng.uniform(*OFF_SCHEDULE_RANGE)
+                nominal_burst = t_burst
                 continue
 
             cycle += 1
             sp_cycle = m["fc3_every"] and cycle % m["fc3_every"] == 0
             t = t_burst
             for plc in targets:
+                if unavailable(plc, t):
+                    t += rng.uniform(*REQ_DELAY)
+                    continue
+                if t >= reconnect_at[plc]:
+                    # The voluntary TCP close/reopen has no Modbus event. Missing
+                    # this cycle gives the same roughly two-period request gap as live.
+                    reconnect_at[plc] = t + rng.expovariate(1 / m["mtbf_s"])
+                    t += rng.uniform(*REQ_DELAY)
+                    continue
                 read_fc4(t, src, plc)
                 if sp_cycle:
                     read_fc3(t + rng.uniform(*FC3_DELAY), src, plc)
@@ -265,16 +354,15 @@ def generate_timeline(rng: random.Random, segments: list[tuple[str, float]],
             period = base_period
             if scn == "poll-storm" and name == POLL_STORM_POLLER:
                 period = base_period / POLL_STORM_FACTOR
-            jitter = rng.uniform(-PACING_JITTER, PACING_JITTER)
-            if rng.random() < STALL_P:
-                jitter += rng.uniform(*STALL_RANGE)
+            jitter = cycle_offset(rng, m)
             if scn == "timing-drift" and name in ("hmi-1", "hmi-2"):
                 # gradual zero-mean jitter creep (mean rate stays constant)
                 span_dur = max(1.0, sp["t_end"] - sp["t_start"])
                 progress = min(1.0, max(0.0, (t_burst - sp["t_start"]) / span_dur))
                 d = DRIFT_MAX_JITTER_S * progress
                 jitter += rng.uniform(-d, d)
-            t_burst += max(0.05, period + jitter)
+            nominal_burst += period
+            t_burst = nominal_burst + jitter
 
     # -- 4. episode-local overlays: rogue-master, exception-storm, recon --
     for sp in spans:
@@ -319,11 +407,11 @@ def generate_timeline(rng: random.Random, segments: list[tuple[str, float]],
                     t += RECON_DWELL_S
 
     # -- 5. operator write events (normal includes op.py read-back) --
-    for wt, plc, addr, wsp, is_flood in writes:
-        events.append(event(wt, OP_IP, PLC_IPS[plc], 6, addr, None, [wsp]))
+    for wt, op_src, plc, addr, wsp, is_flood in writes:
+        events.append(event(wt, op_src, PLC_IPS[plc], 6, addr, None, [wsp]))
         if not is_flood:
-            read_fc4(wt + 0.03, OP_IP, plc)
-            read_fc3(wt + 0.06, OP_IP, plc)
+            read_fc4(wt + 0.03, op_src, plc)
+            read_fc3(wt + 0.06, op_src, plc)
 
     # -- 6. sort, then apply rare baseline + ramping timing-drift exceptions --
     events.sort(key=lambda e: e["ts"])
@@ -426,7 +514,7 @@ def selftest() -> None:
         for e in ev:
             assert list(e.keys()) == EVENT_KEYS, e
             assert isinstance(e["ts"], float)
-            assert e["src"] in poller_ips | {OP_IP}, e["src"]
+            assert e["src"] in poller_ips | set(OP_IPS.values()), e["src"]
             assert e["dst"] in plc_ips, e["dst"]
             assert e["unit_id"] == UNIT_ID and e["fc"] in (3, 4, 6)
             assert isinstance(e["exception"], bool)
@@ -452,13 +540,19 @@ def selftest() -> None:
 
         ev = generate_events(random.Random(seed), hours, "off-schedule", DEFAULT_START_TS)
         hist = _gaps_of(ev, MASTER_IPS[OFF_SCHEDULE_POLLER])
-        assert all(OFF_SCHEDULE_RANGE[0] - 1e-9 <= g <= OFF_SCHEDULE_RANGE[1] + 1e-9 for g in hist)
+        regular = [g for g in hist
+                   if g <= OFF_SCHEDULE_RANGE[1] + 1e-9]
+        assert len(regular) > 0.9 * len(hist)
+        assert all(OFF_SCHEDULE_RANGE[0] - 1e-9 <= g
+                   <= OFF_SCHEDULE_RANGE[1] + 1e-9 for g in regular)
+        # Remaining long gaps are voluntary session reconnects (one missed poll).
+        assert any(g > OFF_SCHEDULE_RANGE[1] for g in hist)
         _gm_off, cv_off = _window_gap_stats(ev, DEFAULT_START_TS)
         assert cv_off < 0.8 * gap_cv, (cv_off, gap_cv)
 
         ev = generate_events(random.Random(seed), hours, "rogue-master", DEFAULT_START_TS)
         srcs = {e["src"] for e in ev}
-        assert ROGUE_IP in srcs and srcs <= poller_ips | {OP_IP, ROGUE_IP}, srcs
+        assert ROGUE_IP in srcs and srcs <= poller_ips | set(OP_IPS.values()) | {ROGUE_IP}, srcs
         rogue = [e for e in ev if e["src"] == ROGUE_IP]
         assert 140 <= len(rogue) <= 220, len(rogue)  # ~10 s period over 1800 s
         assert {e["dst"] for e in rogue} == {PLC_IPS[ROGUE_TARGET]}
@@ -486,6 +580,53 @@ def selftest() -> None:
         early_exc = sum(e["exception"] for e in ev if e["ts"] < mid)
         late_exc = sum(e["exception"] for e in ev if e["ts"] >= mid)
         assert late_exc > early_exc, (early_exc, late_exc)
+
+        # plc-restart: plc-03 is silent for every assigned poller during the
+        # forced mid-scenario outage, while contracts stay unchanged.
+        restart_ev = generate_events(random.Random(seed), hours, "plc-restart",
+                                     DEFAULT_START_TS)
+        restart_mid = DEFAULT_START_TS + hours * 1800.0
+        restart_end = restart_mid + DYNAMICS["plc_downtime_s"]
+        for master in MASTERS:
+            if RESTART_SCENARIO_PLC not in MASTERS[master]["targets"]:
+                continue
+            pair = [e for e in restart_ev
+                    if e["src"] == MASTER_IPS[master]
+                    and e["dst"] == PLC_IPS[RESTART_SCENARIO_PLC]
+                    and e["fc"] in (3, 4)]
+            assert pair and pair[0]["ts"] < restart_mid < pair[-1]["ts"]
+            assert not any(restart_mid <= e["ts"] < restart_end for e in pair)
+            assert any(restart_end <= e["ts"] < restart_end + 60 for e in pair)
+
+        # Shift gate: no background operator writes at night. Flood overlays
+        # deliberately remain anomalous 24 h traffic.
+        night_start = datetime.fromtimestamp(DEFAULT_START_TS).replace(
+            hour=23, minute=0, second=0, microsecond=0).timestamp()
+        night = generate_events(random.Random(seed), 0.25, "normal", night_start)
+        assert not any(e["fc"] == 6 and e["src"] in OP_IPS.values() for e in night)
+        assert in_operator_shift(next_operator_shift(night_start) + 1)
+
+        # Pin the shared dynamics and the non-drifting phase/reconnect model.
+        from unittest.mock import patch
+        assert DYNAMICS["stall_range_s"] == (0.15, 0.75)
+        samples = []
+        sample_rng = random.Random(99)
+        sample_m = dict(jitter_s=0.03, stall_p=0.0, stall_range_s=(0.15, 0.75))
+        for _ in range(100_000):
+            samples.append(cycle_offset(sample_rng, sample_m))
+        assert abs(statistics.mean(samples)) < 0.001
+        with patch.dict(DYNAMICS, {"plc_restart_mtbf_s": 0}), \
+                patch.dict(MASTERS["hmi-1"],
+                           {"mtbf_s": 8.0, "jitter_s": 0.0, "stall_p": 0.0}):
+            paced = generate_events(random.Random(21), 200 / 3600, "normal",
+                                    DEFAULT_START_TS)
+        fc4 = sorted(e["ts"] for e in paced
+                    if e["src"] == MASTER_IPS["hmi-1"]
+                    and e["dst"] == PLC_IPS["plc-01"] and e["fc"] == 4)
+        assert any(b - a > 3.5 for a, b in zip(fc4, fc4[1:])), "no reconnect gap"
+        phase = fc4[0]
+        assert all(abs((ts - phase) / 2.0 - round((ts - phase) / 2.0)) < 0.001
+                   for ts in fc4), "cycle jitter/stall accumulated into nominal phase"
 
         # multi-segment timeline continuity check
         tl, spans = generate_timeline(

@@ -24,6 +24,7 @@ peers and `--writers` returns exception 0x01 for unauthorized FC5/6/15/16;
 omitting every flag leaves the standalone server unrestricted.
 """
 import logging
+import os
 
 # pymodbus logs noisy errors on client disconnects; we only care about the
 # request log below (plain print, so nothing can swallow it).
@@ -54,12 +55,15 @@ try:  # fleet device identity lives in the generator (single source of truth)
         DEVICE_MODEL,
         DEVICE_REVISION,
         DEVICE_VENDOR,
+        DYNAMICS,
     )
+    RESTART_MTBF_S = DYNAMICS["plc_restart_mtbf_s"]
 except ImportError:  # standalone outside the lab tree: same firmware defaults
     DEVICE_VENDOR = "Ot-Anom Labs"
     DEVICE_MODEL = "Heated Loop Controller"
     DEVICE_APP_NAME = "Heated Loop Controller"
     DEVICE_REVISION = "1.4.2"
+    RESTART_MTBF_S = 72 * 3600.0
 
 # --- process simulation defaults (temperatures in tenths of °C) ---
 AMBIENT = 200      # ambient temperature 20.0 °C; PV starts here
@@ -105,6 +109,17 @@ IDENTITY_CONFORMITY = 0x81   # basic+regular stream access + individual access
 RESPONSE_JITTER_MS = 2.0     # scan-cycle jitter around --response-delay
 
 NAME = "plc"  # node name for log lines (set from --name / hostname)
+
+
+def run_restart_timer(mtbf_s: float) -> None:
+    """Exit after one exponential lifetime so the external supervisor cold-starts us."""
+    if mtbf_s <= 0:
+        return
+    lifetime = random.expovariate(1.0 / mtbf_s)
+    out(f"restart timer armed: lifetime {lifetime:.3f}s, mean {mtbf_s:g}s")
+    time.sleep(lifetime)
+    out("restart timer expired; exiting for supervised cold start")
+    os._exit(0)
 
 
 def out(msg: str) -> None:
@@ -528,6 +543,9 @@ def parse_args(argv: list[str] | None = None):
     ap.add_argument("--response-delay", type=float, default=0.0, metavar="MS",
                     help="delay every response by MS milliseconds ±2 ms jitter "
                          "(default: 0)")
+    ap.add_argument("--restart-mtbf", type=float, default=RESTART_MTBF_S, metavar="S",
+                    help="exponential supervised restart lifetime, 0 disables "
+                         "(default: 72 h)")
     return ap.parse_args(argv)
 
 
@@ -552,6 +570,10 @@ def main() -> None:
         name="process-sim", daemon=True,
     )
     sim.start()
+    restart = threading.Thread(
+        target=run_restart_timer, args=(a.restart_mtbf,),
+        name="restart-timer", daemon=True)
+    restart.start()
     out(
         f"sim: process simulation running ({1 / a.tick:.1f} Hz tick, "
         f"ambient {a.ambient / 10:.1f} C, hysteresis ±{a.hysteresis / 10:.1f} C)"
@@ -566,8 +588,12 @@ def main() -> None:
     PolicyRequestHandler.device_objects = device_id_objects(
         DEVICE_VENDOR, product_code(a.name), DEVICE_REVISION,
         DEVICE_MODEL, DEVICE_APP_NAME)
+    # A supervised cold restart must be able to rebind while the previous
+    # process's client sessions are in TIME_WAIT. Without SO_REUSEADDR,
+    # pymodbus can fail create_server and its helper waits forever (its bind
+    # error is below logging.CRITICAL, intentionally silenced above).
     StartTcpServer(context=context, address=(a.bind, 502),
-                   handler=PolicyRequestHandler)
+                   handler=PolicyRequestHandler, allow_reuse_address=True)
 
 
 # ---------------------------------------------------------------- selftest
@@ -687,9 +713,13 @@ def selftest() -> int:
           and PolicyRequestHandler.response_delay_ms == 0,
           "handler defaults are unrestricted")
     f = parse_args(["--unit", "1", "--max-clients", "8",
-                    "--idle-timeout", "120", "--response-delay", "5"])
-    check((f.unit, f.max_clients, f.idle_timeout, f.response_delay)
-          == (1, 8, 120, 5), "fleet PLC flags parse")
+                    "--idle-timeout", "120", "--response-delay", "5",
+                    "--restart-mtbf", "0"])
+    check((f.unit, f.max_clients, f.idle_timeout, f.response_delay,
+           f.restart_mtbf) == (1, 8, 120, 5, 0),
+          "fleet PLC flags parse; zero restart MTBF disables self-restart")
+    check(d.restart_mtbf == RESTART_MTBF_S == 72 * 3600,
+          "standalone restart lifetime defaults to 72 h from the generator")
 
     # device identification: basic + regular, conformity 0x81, no pymodbus
     objs = device_id_objects(DEVICE_VENDOR, product_code("plc-07"),

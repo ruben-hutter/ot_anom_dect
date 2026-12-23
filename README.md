@@ -47,11 +47,12 @@ Details: [`lab/README.md`](lab/README.md).
 | `lab/switch/setup.sh` | generated `ot-switch` setup: VLAN bridge `br0`, SVI `br0.101` (`172.31.101.2`), endpoint-ingress + infra-IP-egress SPAN, switch background services |
 | `lab/services/` | background OT chatter scripts bind-mounted into the nodes: query-only NTP client/server, SNMPv2c agent/poller, syslog collector/clients, ICMP monitor |
 | `lab/policy_check.py` | live full-matrix firewall/PLC/P0 checks, PLC wire-behaviour checks (device id, FC set, unit filter, connection limit), NTP/SNMP/syslog checks + exactly-once inter-zone sensor assertion (`just policy-check`) |
+| `lab/dynamics_check.py` | accelerated ~90 s live test of sensor-observed scan jitter/stalls, reconnect handshakes, and supervised PLC outage/recovery (`just dynamics-check`) |
 | `lab/node.Dockerfile` | node image: digest-pinned debian:bookworm-slim + python3-pymodbus + tcpdump + iproute2 + iputils-ping + nftables + chrony + snmpd/snmp → `ot-anom-node:latest` |
 | `lab/sensor.Dockerfile` | sensor image: `zeek/zeek` + vendored `cisagov/icsnpp-modbus` scripts + conn/ntp/snmp/syslog analyzers, JSON logs, sniffing the SPAN port → `ot-anom-sensor:latest` |
 | `lab/icsnpp/` | vendored icsnpp-modbus Zeek scripts (`modbus_detailed.log` etc.; see `PROVENANCE.md`) |
-| `lab/modbus/` | pymodbus scripts bind-mounted into the nodes: `server.py` (PLC wire behaviour + process sim), `master.py` (scan-loop poller), `op.py` (setpoint write), `recon.py` (raw-frame scanner for `just recon`) |
-| `lab/simulate.py` | **offline** continuous fleet-shaped traffic simulator → `events.jsonl` (normal + 7 anomaly scenarios incl. `recon`, deterministic per `--seed`) |
+| `lab/modbus/` | pymodbus scripts bind-mounted into the nodes: `server.py` + `supervise.sh` (PLC wire/process behaviour + restarts), `master.py` (jittered scan loop + session reconnects), `operator.py` (shift-hour writes), `op.py` (manual setpoint write), `recon.py` (raw-frame scanner for `just recon`) |
+| `lab/simulate.py` | **offline** continuous fleet-shaped traffic simulator → `events.jsonl` (normal + 8 anomaly scenarios incl. `recon`/`plc-restart`, deterministic per `--seed`; imports the generator's dynamics) |
 | `lab/featurize.py` | featurizer → 60 s `windows.csv` (pinned 13-column schema) from `events.jsonl`, pcaps (host-side `tshark`) and/or the sensor's Zeek `modbus_detailed.log` (`--zeek`) |
 | `lab/sensor/detector.py` | **live Tier-1 sensor daemon**: tails `modbus_detailed.log`, rolling 5-min JSONL buffer, 60 s windows, k-means + EWMA (pre-trained baseline or live warmup), incident bundles (`alert.json` + `modbus_detailed_5min.jsonl.gz`) → `lab/data/tier2-inbox/` |
 | `lab/detect_kmeans.py` | **offline** one-class k-means detector (`window_id,score,alert`) |

@@ -10,6 +10,7 @@ image := 'ot-anom-node:latest'
 sensor_image := 'ot-anom-sensor:latest'
 plcs := `python3 gen_topology.py --names plc`
 masters := `python3 gen_topology.py --names master`
+ops := `python3 gen_topology.py --names op`
 n_containers := `python3 gen_topology.py --names containers | wc -w`   # 16 OT devices + ot-switch + ot-fw + sensor
 sensor := 'clab-ot-anom-sensor'
 sensor_log_dir := 'data/sensor-logs'
@@ -38,7 +39,7 @@ up: topology
     mkdir -p data/sensor-logs data/tier2-inbox
     clab dep -t {{tpl}}
     echo "lab is up: {{n_containers}} containers (16 OT devices + ot-switch + ot-fw + sensor), PLC sims running."
-    echo "try: just hello | just run | just sp | just policy-check | just capture | just sensor-status"
+    echo "try: just hello | just run | just operators | just dynamics-check | just policy-check"
 
 # smoke test every PLC: operator setpoint write (FC6) + read-back (FC4/FC3)
 hello:
@@ -70,6 +71,36 @@ run secs='30':
     echo "--- plc-01 saw (last 10 requests) ---"
     docker exec clab-ot-anom-plc-01 sh -c 'tail -10 /tmp/modbus-server.log'
 
+# Start independent shift-hour Poisson operators on both op consoles.
+# secs=0 runs until operators-stop; `run` intentionally does not start these.
+operators secs='0': operators-stop
+    #!/bin/sh
+    set -eu
+    flags=$(python3 gen_topology.py --operator-args)
+    for op in {{ops}}; do
+      docker exec -d "clab-ot-anom-$op" sh -c \
+        "python3 /opt/modbus/operator.py $flags --duration {{secs}} >/tmp/operator.log 2>&1"
+      echo "started $op shift operator ({{secs}}s; 0 means until operators-stop)"
+    done
+
+operators-stop:
+    #!/bin/sh
+    for op in {{ops}}; do
+      docker exec "clab-ot-anom-$op" \
+        python3 /opt/modbus/proc_signal.py /opt/modbus/operator.py >/dev/null 2>&1 || true
+    done
+
+# Signal only the PLC's python child. The bind-mounted supervisor waits for
+# the requested one-shot downtime, then cold-starts the process simulation.
+plc-restart plc='plc-01' downtime='8':
+    docker exec clab-ot-anom-{{plc}} sh /opt/modbus/restart.sh {{downtime}}
+    @echo "restarting {{plc}} under its supervisor ({{downtime}}s downtime)"
+
+# Accelerated live verification: sensor-observed jitter/stall, fresh TCP
+# handshake after a session drop, and a PLC outage followed by recovery.
+dynamics-check:
+    python3 dynamics_check.py
+
 # operator action: FC6 write of hr[0] setpoint in tenths of °C
 # e.g. `just sp 300 plc-07 op-2`
 sp tenths='250' plc='plc-01' op='op-1':
@@ -95,7 +126,7 @@ fw-log:
 # ---- offline data pipeline (host-side scripts, no lab needed) ----
 
 # simulate `hours` of lab-like traffic into data/sim-<scenario>.jsonl
-# scenarios: normal poll-storm write-flood off-schedule rogue-master exception-storm timing-drift recon
+# scenarios: normal poll-storm write-flood off-schedule rogue-master exception-storm timing-drift recon plc-restart
 simulate hours='1' scenario='normal':
     python3 simulate.py --hours {{hours}} --scenario {{scenario}} --out data/sim-{{scenario}}.jsonl
     @echo "-> data/sim-{{scenario}}.jsonl  (featurize: just featurize data/sim-{{scenario}}.jsonl)"
@@ -120,7 +151,7 @@ sim-all hours='0.5':
     #!/bin/sh
     set -e
     mkdir -p data
-    for s in normal poll-storm write-flood off-schedule rogue-master exception-storm timing-drift recon; do
+    for s in normal poll-storm write-flood off-schedule rogue-master exception-storm timing-drift recon plc-restart; do
         python3 simulate.py --hours {{hours}} --scenario "$s" --out "data/sim-$s.jsonl"
         python3 featurize.py --events "data/sim-$s.jsonl" --out "data/sim-$s-windows.csv" 2>/dev/null
     done
@@ -196,9 +227,12 @@ down:
 [private]
 pollers secs='30':
     #!/bin/sh
-    python3 gen_topology.py --masters | while IFS='|' read -r name interval targets; do
-      docker exec -d "clab-ot-anom-$name" sh -c "python3 /opt/modbus/master.py --targets '$targets' --interval '$interval' --duration {{secs}} >/tmp/poller.log 2>&1"
-      echo "started poller $name (every ${interval}s -> $targets)"
+    set -eu
+    python3 gen_topology.py --masters | while IFS='|' read -r \
+        name interval targets fc3_every jitter stall_p stall_min stall_max mtbf; do
+      docker exec -d "clab-ot-anom-$name" sh -c \
+        "python3 /opt/modbus/master.py --targets '$targets' --interval '$interval' --duration {{secs}} --fc3-every '$fc3_every' --jitter '$jitter' --stall-p '$stall_p' --stall-min '$stall_min' --stall-max '$stall_max' --mtbf '$mtbf' >/tmp/poller.log 2>&1"
+      echo "started poller $name (${interval}s +/-${jitter}s, stall-p=${stall_p}, mtbf=${mtbf}s -> $targets)"
     done
 
 # run all offline selftests (generator, PLC server, simulator, featurizer
@@ -206,6 +240,9 @@ pollers secs='30':
 check:
     python3 gen_topology.py --selftest
     python3 modbus/server.py --selftest
+    python3 modbus/master.py --selftest
+    python3 modbus/operator.py --selftest
+    python3 dynamics_check.py --selftest
     python3 simulate.py --selftest
     python3 featurize.py --selftest
     python3 detect_kmeans.py --selftest
