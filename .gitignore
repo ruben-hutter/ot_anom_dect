@@ -21,3 +21,7 @@ GLOSSARY-MAP.md
 
 # Received theses / papers (reference reading, not repo content)
 docs/*.pdf
+
+# Web UI build artifacts & dependencies
+lab/ui/node_modules/
+lab/ui/dist/

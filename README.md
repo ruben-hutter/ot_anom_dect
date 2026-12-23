@@ -14,6 +14,7 @@ just run               # all 4 pollers scan the PLC fleet: watch process values 
 just detect &          # live Tier-1 detector tails the sensor's Zeek log (10 min live warmup)
 just inject-flood 120  # unauthorized FC6 writes -> incident bundle in lab/data/tier2-inbox/
 just inbox             # inspect the escalated bundles (alert.json + last 5 min of modbus_detailed.log)
+just ui                # open the live topology + Tier-1/Tier-2 LLM triage web UI on http://127.0.0.1:8080
 just down              # tear down
 ```
 
@@ -48,7 +49,9 @@ Details: [`lab/README.md`](lab/README.md).
 | `lab/modbus/` | pymodbus scripts bind-mounted into the nodes: `server.py` (PLC + process sim), `master.py` (scan-loop poller), `op.py` (setpoint write) |
 | `lab/simulate.py` | **offline** continuous fleet-shaped traffic simulator → `events.jsonl` (normal + 6 anomaly scenarios, deterministic per `--seed`) |
 | `lab/featurize.py` | featurizer → 60 s `windows.csv` (pinned 13-column schema) from `events.jsonl`, pcaps (host-side `tshark`) and/or the sensor's Zeek `modbus_detailed.log` (`--zeek`) |
-| `lab/sensor/detector.py` | **live Tier-1 sensor daemon**: tails `modbus_detailed.log`, rolling 5-min JSONL buffer, 60 s windows, k-means + EWMA (pre-trained baseline or live warmup), incident bundles (`alert.json` + `modbus_detailed_5min.jsonl.gz`) → `lab/data/tier2-inbox/` |
+| `lab/sensor/detector.py` | **live Tier-1 sensor daemon**: tails `modbus_detailed.log`, rolling 5-min JSONL buffer, 60 s windows, k-means + EWMA (pre-trained baseline or live warmup), per-window `scores.jsonl`, incident bundles (`alert.json` + `modbus_detailed_5min.jsonl.gz`) → `lab/data/tier2-inbox/` |
+| `lab/ui_server.py` | **web UI backend** (stdlib HTTP/SSE): serves `lab/ui/dist/` + live lab / replay API, Tier-2 LLM triage hook (`TIER2_LLM_URL` or `GEMINI_API_KEY`, deterministic fallback), and lab scenario controls |
+| `lab/ui/` | **Option B web UI** (React + TypeScript + Vite + Tailwind): interactive VLAN topology map, live PLC PV/SP telemetry, Tier-1 k-means/EWMA inspector & charts, Tier-2 LLM triage & 5-min Zeek bundle viewer, 60 s window scrubber |
 | `lab/detect_kmeans.py` | **offline** one-class k-means detector (`window_id,score,alert`) |
 | `lab/detect_iforest.py` | **offline** Isolation Forest detector (`window_id,score,alert`) |
 | `lab/detect_ewma.py` | **offline** EWMA control-chart detector (`window_id,score,alert`) |

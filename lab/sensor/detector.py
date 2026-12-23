@@ -413,7 +413,48 @@ class Detector:
         (self.state / "state.json").write_text(json.dumps({
             "log": str(self.log), "offset": self.tail.offset,
             "suppress_until": self.suppress_until, "incidents": self.incidents,
+            "warmup_target": self.km.warmup,
+            "warmup_count": len(self.km.train) if self.km.model is None else self.km.warmup,
+            "kmeans_mode": self.km.mode, "ewma_mode": self.ew.mode,
+            "armed": self.km.model is not None and self.ew.limits is not None,
             "updated": time.time()}) + "\n")
+
+    def _append_score(self, minute: int, row: dict, km: dict | None, ew: dict | None,
+                      raw_alert: bool, suppressed: bool, incident_id: str | None) -> None:
+        feats = {k: (None if row.get(k) is None or (isinstance(row.get(k), float) and np.isnan(row.get(k))) else row.get(k))
+                 for k in featurize.HEADER}
+        rec = {
+            "window_id": minute,
+            "t_start": row["t_start"],
+            "t_end": row["t_end"],
+            "features": feats,
+            "kmeans": km and {
+                "score": round(km["score"], 4),
+                "threshold": round(km["threshold"], 4),
+                "alert": km["alert"],
+                "k": km["k"],
+                "mode": km["mode"],
+            },
+            "ewma": ew and {
+                "score": ew["score"],
+                "ooc": ew["ooc"],
+                "new_alarm": ew["new_alarm"],
+                "sigma": ew["sigma"],
+                "span": ew["span"],
+                "mode": ew["mode"],
+                "z": {f: round(v, 3) for f, v in ew["z"].items()},
+            },
+            "warming": km is None or ew is None,
+            "warmup_count": len(self.km.train) if self.km.model is None else self.km.warmup,
+            "warmup_target": self.km.warmup,
+            "raw_alert": raw_alert,
+            "suppressed": suppressed,
+            "alert": raw_alert and not suppressed,
+            "incident_id": incident_id,
+            "suppress_until": self.suppress_until,
+        }
+        with open(self.state / "scores.jsonl", "a") as fh:
+            fh.write(json.dumps(rec) + "\n")
 
     # -- ingestion ---------------------------------------------------------
     def ingest(self, records: list[tuple[str, dict]]) -> int:
@@ -478,7 +519,9 @@ class Detector:
             self.km.observe(row)
             km = self.km.score(row)
         ew = self.ew.score(row)
-        alert = bool((km and km["alert"]) or (ew and ew["new_alarm"]))
+        raw_alert = bool((km and km["alert"]) or (ew and ew["new_alarm"]))
+        alert = raw_alert
+        suppressed = False
         self.history.append(row)
         if len(self.history) > HISTORY_ROWS:
             del self.history[:len(self.history) - HISTORY_ROWS]
@@ -486,6 +529,7 @@ class Detector:
         stamp = time.strftime("%H:%M", time.gmtime(minute * WINDOW_S))
         if alert and self.suppress_until is not None and minute < self.suppress_until:
             alert = False
+            suppressed = True
             if not self.quiet:
                 print(f"[{stamp}] alert suppressed (cooldown) km={km and round(km['score'], 2)} "
                       f"ewma={ew and ew['score']}", flush=True)
@@ -494,9 +538,12 @@ class Detector:
             ews = f"{ew['score']:.2f}" if ew else "warming"
             print(f"[{stamp}] n_req={row['n_req']} masters={row['n_masters']} writes={row['n_write_fc']} "
                   f"kmeans={kms} ewma={ews}" + ("  *** ALERT ***" if alert else ""), flush=True)
+        incident_id = None
         if alert:
-            self.write_incident(minute, row, km, ew)
+            dest = self.write_incident(minute, row, km, ew)
+            incident_id = dest.name
             self.suppress_until = minute + self.cooldown
+        self._append_score(minute, row, km, ew, raw_alert, suppressed, incident_id)
         self._save_state()
 
     # -- escalation --------------------------------------------------------

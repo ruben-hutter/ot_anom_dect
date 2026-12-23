@@ -195,7 +195,7 @@ pollers secs='30':
     done
 
 # run all offline selftests (generator, simulator, featurizer incl. --zeek,
-# detectors, live sensor detector replay/escalation, benchmark)
+# detectors, live sensor detector replay/escalation, benchmark, web UI backend)
 check:
     python3 gen_topology.py --selftest
     python3 simulate.py --selftest
@@ -205,6 +205,7 @@ check:
     python3 detect_ewma.py --selftest
     python3 sensor/detector.py --selftest
     python3 benchmark.py --selftest
+    python3 ui_server.py --selftest
 
 # ---- passive sensor (Zeek + icsnpp-modbus on the SPAN port) + Tier-1 detector ----
 
@@ -312,3 +313,21 @@ benchmark hours-train='12' hours-normal-eval='4' recovery-min='60' seed='42':
 topology:
     python3 gen_topology.py --out {{tpl}} --fw-out fw/nftables.conf
     @echo "regenerated {{tpl}} + fw/* + switch/setup.sh — commit them if the fleet changed"
+
+# ---- web UI (Option B: Interactive Topology & Side Inspector) ----
+
+# build the React/Tailwind frontend bundle into lab/ui/dist/
+ui-build:
+    #!/bin/sh
+    set -eu
+    cd ui
+    [ -d node_modules ] || npm install
+    npm run build
+
+# start the web UI (auto-builds frontend if missing; works in Live Lab + Replay modes)
+# pass `just ui 8080 0.0.0.0` to expose on LAN; set TIER2_LLM_URL or GEMINI_API_KEY for live LLM triage
+ui port='8080' host='127.0.0.1':
+    #!/bin/sh
+    set -eu
+    [ -f ui/dist/index.html ] || {{just_executable()}} ui-build
+    exec python3 ui_server.py --host {{host}} --port {{port}}
