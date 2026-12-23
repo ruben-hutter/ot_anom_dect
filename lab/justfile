@@ -75,7 +75,14 @@ run secs='30':
 sp tenths='250' plc='plc-01' op='op-1':
     docker exec clab-ot-anom-{{op}} python3 /opt/modbus/op.py {{plc}} {{tenths}}
 
-# live test: allowed matrix, firewall drops, PLC trust/writes, P0, sensor once
+# live wire-behaviour probe of one PLC from a named source container
+# (raw Modbus frames: 0x2B device id, FC 0x07/0x0B/0x11/0x16/0x17/0x18,
+# unit-id sweep, out-of-range read, over-long write; non-zero exit on mismatch)
+recon plc='plc-01' src='scada-1':
+    docker exec clab-ot-anom-{{src}} python3 /opt/modbus/recon.py {{plc}}
+
+# live test: allowed matrix, firewall drops, PLC trust/writes, PLC wire
+# behaviour, P0, sensor once
 policy-check:
     python3 policy_check.py
 
@@ -88,7 +95,7 @@ fw-log:
 # ---- offline data pipeline (host-side scripts, no lab needed) ----
 
 # simulate `hours` of lab-like traffic into data/sim-<scenario>.jsonl
-# scenarios: normal poll-storm write-flood off-schedule rogue-master exception-storm timing-drift
+# scenarios: normal poll-storm write-flood off-schedule rogue-master exception-storm timing-drift recon
 simulate hours='1' scenario='normal':
     python3 simulate.py --hours {{hours}} --scenario {{scenario}} --out data/sim-{{scenario}}.jsonl
     @echo "-> data/sim-{{scenario}}.jsonl  (featurize: just featurize data/sim-{{scenario}}.jsonl)"
@@ -108,12 +115,12 @@ featurize-zeek log out='data/windows.csv':
     python3 featurize.py --zeek {{log}} --out {{out}}
     @echo "-> {{out}}"
 
-# generate all 7 scenarios + per-scenario windows.csv + feature comparison table
+# generate all scenarios + per-scenario windows.csv + feature comparison table
 sim-all hours='0.5':
     #!/bin/sh
     set -e
     mkdir -p data
-    for s in normal poll-storm write-flood off-schedule rogue-master exception-storm timing-drift; do
+    for s in normal poll-storm write-flood off-schedule rogue-master exception-storm timing-drift recon; do
         python3 simulate.py --hours {{hours}} --scenario "$s" --out "data/sim-$s.jsonl"
         python3 featurize.py --events "data/sim-$s.jsonl" --out "data/sim-$s-windows.csv" 2>/dev/null
     done
@@ -194,10 +201,11 @@ pollers secs='30':
       echo "started poller $name (every ${interval}s -> $targets)"
     done
 
-# run all offline selftests (generator, simulator, featurizer incl. --zeek,
-# detectors, live sensor detector replay/escalation, benchmark)
+# run all offline selftests (generator, PLC server, simulator, featurizer
+# incl. --zeek, detectors, live sensor detector replay/escalation, benchmark)
 check:
     python3 gen_topology.py --selftest
+    python3 modbus/server.py --selftest
     python3 simulate.py --selftest
     python3 featurize.py --selftest
     python3 detect_kmeans.py --selftest

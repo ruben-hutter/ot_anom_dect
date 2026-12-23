@@ -66,6 +66,28 @@ PROBE_BAD_ADDRS = (999, 1024, 2048, 4096)
 DRIFT_MAX_JITTER_S = 1.2        # timing-drift: ± s zero-mean jitter at end of ramp
 DRIFT_MAX_EXCEPT_P = 0.0035     # timing-drift: rising exception rate at end of ramp
 
+RECON_SRC_MASTER = "scada-1"    # one master sweeps every PLC like `just recon`
+RECON_DWELL_S = 3.0             # a few seconds probing each PLC in turn
+# Probe sequence per PLC: (fc, addr, count, values, exception, unit_id).
+# These are the wire probes of lab/modbus/recon.py; the unit-id sweep appends
+# the four unit ids (0, 1, 2, 255) at the end of each PLC's burst.
+RECON_PROBES = [
+    (43, None, None, [3], False, UNIT_ID),   # 2B/0E basic device id (3 objects)
+    (43, None, None, None, True, UNIT_ID),   # 2B/0E unknown object -> 0x02
+    (7, None, None, None, True, UNIT_ID),    # FC07 serial-line only -> 0x01
+    (11, None, None, None, True, UNIT_ID),   # FC0B serial-line only -> 0x01
+    (17, None, None, None, True, UNIT_ID),   # FC11 serial-line only -> 0x01
+    (22, None, None, None, True, UNIT_ID),   # FC16 mask write -> 0x01
+    (23, None, None, None, True, UNIT_ID),   # FC17 read/write multiple -> 0x01
+    (24, None, None, None, True, UNIT_ID),   # FC18 read FIFO queue -> 0x01
+    (8, None, None, [0xBEEF], False, UNIT_ID),  # FC08/0000 echo
+    (8, None, None, None, True, UNIT_ID),    # FC08 other sub-function -> 0x01
+    (3, 60000, 2, None, True, UNIT_ID),      # out-of-range read -> 0x02
+    (16, 0, 124, None, True, UNIT_ID),       # over-long FC16 write -> 0x03
+    (90, None, None, None, True, UNIT_ID),   # unknown FC 0x5A -> 0x01
+]
+RECON_UNIT_SWEEP = (1, 0, 2, 255)            # only unit 1 answers
+
 SCENARIOS = [
     "normal",
     "poll-storm",
@@ -74,6 +96,7 @@ SCENARIOS = [
     "rogue-master",
     "exception-storm",
     "timing-drift",
+    "recon",
 ]
 
 EVENT_KEYS = ["ts", "src", "dst", "unit_id", "fc", "addr", "count", "values", "exception"]
@@ -126,12 +149,12 @@ def build_timelines(rng: random.Random, seconds: float,
 
 def event(ts: float, src: str, dst: str, fc: int, addr: int | None,
           count: int | None, values: list[int] | None,
-          exception: bool = False) -> dict:
+          exception: bool = False, unit_id: int = UNIT_ID) -> dict:
     return {
         "ts": round(ts, 3),
         "src": src,
         "dst": dst,
-        "unit_id": UNIT_ID,
+        "unit_id": unit_id,
         "fc": fc,
         "addr": addr,
         "count": count,
@@ -253,7 +276,7 @@ def generate_timeline(rng: random.Random, segments: list[tuple[str, float]],
                 jitter += rng.uniform(-d, d)
             t_burst += max(0.05, period + jitter)
 
-    # -- 4. episode-local overlays: rogue-master and exception-storm probes --
+    # -- 4. episode-local overlays: rogue-master, exception-storm, recon --
     for sp in spans:
         if sp["scenario"] == "rogue-master":
             t = sp["t_start"] + rng.uniform(0, ROGUE_INTERVAL)
@@ -274,6 +297,26 @@ def generate_timeline(rng: random.Random, segments: list[tuple[str, float]],
                     events.append(event(t, probe_src, PLC_IPS[plc], 3, addr, 10,
                                         None, exception=True))
                 t += rng.expovariate(1 / PROBE_MEAN_S)
+        elif sp["scenario"] == "recon":
+            # `just recon`-style sweep: one master probes every PLC in turn,
+            # a few seconds per PLC, repeating across the episode.
+            src = MASTER_IPS[RECON_SRC_MASTER]
+            t = sp["t_start"] + rng.uniform(0.0, 1.0)
+            while t < sp["t_end"]:
+                for plc in plc_names:
+                    if t >= sp["t_end"]:
+                        break
+                    probes = list(RECON_PROBES)
+                    pv, heater, _sp_now = snap(plc, t)
+                    for unit in RECON_UNIT_SWEEP:
+                        values = [pv, heater] if unit == UNIT_ID else None
+                        probes.append((4, 0, 2, values, False, unit))
+                    step = RECON_DWELL_S / (len(probes) + 1)
+                    for i, (fc, addr, count, values, exc, unit) in enumerate(probes):
+                        ts = t + step * (i + 1) + rng.uniform(-0.2 * step, 0.2 * step)
+                        events.append(event(ts, src, PLC_IPS[plc], fc, addr, count,
+                                            values, exception=exc, unit_id=unit))
+                    t += RECON_DWELL_S
 
     # -- 5. operator write events (normal includes op.py read-back) --
     for wt, plc, addr, wsp, is_flood in writes:
@@ -423,6 +466,20 @@ def selftest() -> None:
         ev = generate_events(random.Random(seed), hours, "exception-storm", DEFAULT_START_TS)
         assert sum(e["exception"] for e in ev) >= 80
         assert any(e["fc"] in (8, 43) for e in ev)
+
+        ev = generate_events(random.Random(seed), hours, "recon", DEFAULT_START_TS)
+        recon_src = MASTER_IPS[RECON_SRC_MASTER]
+        probes = [e for e in ev if e["src"] == recon_src and (
+            e["fc"] in (43, 7, 8, 11, 17, 22, 23, 24, 90, 16)
+            or (e["fc"] == 3 and (e["addr"] or 0) >= 1000)
+            or (e["fc"] == 4 and e["unit_id"] != UNIT_ID))]
+        assert probes, "recon scenario produced no probes"
+        assert {e["dst"] for e in probes} == set(PLC_IPS.values())
+        assert {e["unit_id"] for e in probes} >= {0, 2, 255}
+        assert sum(e["exception"] for e in ev) >= 200
+        assert sum(e["fc"] not in (1, 2, 3, 4, 5, 6, 15, 16) for e in ev) >= 200
+        assert all(e["exception"] or e["fc"] not in (1, 2, 3, 4, 5, 6, 15, 16)
+                   for e in probes if e["fc"] != 4)
 
         ev = generate_events(random.Random(seed), hours, "timing-drift", DEFAULT_START_TS)
         mid = DEFAULT_START_TS + hours * 1800.0

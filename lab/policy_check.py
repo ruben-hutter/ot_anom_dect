@@ -3,7 +3,11 @@
 
 Run from lab/ as `just policy-check` with the 19-container lab deployed. The
 probes execute inside the named source containers, so no management-plane
-traffic can accidentally satisfy a check. Exit status is non-zero on any
+traffic can accidentally satisfy a check. Covers the Modbus allow matrix,
+firewall drops, PLC trust/write policy and wire behaviour (device
+identification without pymodbus, function-code set and exceptions, unit-id
+filter, connection limit), P0 management isolation, the passive sensor and
+background services (NTP/SNMP/syslog). Exit status is non-zero on any
 failure; all independent failures are reported before exiting.
 """
 from __future__ import annotations
@@ -16,6 +20,10 @@ import time
 from pathlib import Path
 
 from gen_topology import (
+    DEVICE_APP_NAME,
+    DEVICE_MODEL,
+    DEVICE_REVISION,
+    DEVICE_VENDOR,
     INFRA_IPS,
     MASTERS,
     NTP_SERVER,
@@ -158,6 +166,185 @@ print(f"mode=4 stratum={data[1]} version={(data[0] >> 3) & 7}", flush=True)
 '''
 
 
+# Executed via `docker exec -i <source> python3 - <mode> <args...>`. Raw
+# Modbus/TCP frames (no pymodbus client) checking the PLC wire behaviour:
+# device identification, function-code set/exceptions, unit-id filter and
+# the simultaneous-connection limit. Prints a JSON summary; non-zero exit on
+# any mismatch.
+PLC_PROBE = r'''
+import json
+import socket
+import struct
+import sys
+
+mode, target = sys.argv[1], sys.argv[2]
+args = sys.argv[3:]
+
+
+def fail(message):
+    print(message, file=sys.stderr, flush=True)
+    raise SystemExit(1)
+
+
+def mbap(pdu, unit=1, tid=1):
+    return struct.pack(">HHHB", tid, 0, len(pdu) + 1, unit) + pdu
+
+
+def connect():
+    s = socket.create_connection((target, 502), timeout=2.0)
+    s.settimeout(2.0)
+    return s
+
+
+def recv_exact(s, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = s.recv(size - len(data))
+        if not chunk:
+            raise EOFError("peer closed")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def request(s, pdu, unit=1, tid=1, timeout=2.0):
+    s.settimeout(timeout)
+    s.sendall(mbap(pdu, unit, tid))
+    try:
+        header = recv_exact(s, 6)
+        _tid, pid, length = struct.unpack(">HHH", header)
+        body = recv_exact(s, length)
+    except (socket.timeout, TimeoutError):
+        return None
+    if pid != 0:
+        fail(f"bad protocol id {pid} in response")
+    return body[1:]
+
+
+def fcread(count=2):
+    return bytes([4]) + struct.pack(">HH", 0, count)
+
+
+if mode == "device":
+    vendor, product, revision, model, app = args
+    s = connect()
+    resp = request(s, bytes([0x2B, 0x0E, 0x01, 0x00]))
+    if resp is None or len(resp) < 7 or resp[:2] != b"\x2b\x0e":
+        fail(f"no 2B/0E basic response: {resp!r}")
+    if resp[3] != 0x81 or resp[4:6] != b"\x00\x00":
+        fail(f"unexpected conformity/more/next: {resp.hex()}")
+    count = resp[6]
+    objs, pos = {}, 7
+    for _ in range(count):
+        oid, length = resp[pos], resp[pos + 1]
+        objs[oid] = resp[pos + 2:pos + 2 + length].decode("ascii", "replace")
+        pos += 2 + length
+    if set(objs) != {0, 1, 2} or objs[0] != vendor or objs[1] != product \
+            or objs[2] != revision:
+        fail(f"basic objects mismatch: {objs}")
+    if "pymodbus" in resp.decode("latin-1").lower():
+        fail("response mentions pymodbus")
+    resp = request(s, bytes([0x2B, 0x0E, 0x02, 0x00]))
+    if resp is None or resp[:2] != b"\x2b\x0e":
+        fail("no 2B/0E regular response")
+    count = resp[6]
+    objs, pos = {}, 7
+    for _ in range(count):
+        oid, length = resp[pos], resp[pos + 1]
+        objs[oid] = resp[pos + 2:pos + 2 + length].decode("ascii", "replace")
+        pos += 2 + length
+    if objs.get(5) != model or objs.get(6) != app:
+        fail(f"regular objects mismatch: {objs}")
+    if "pymodbus" in resp.decode("latin-1").lower():
+        fail("regular response mentions pymodbus")
+    resp = request(s, bytes([0x2B, 0x0E, 0x04, 0x7F]))
+    if resp != b"\xab\x02":
+        fail(f"unknown object should be exception 0x02, got {resp!r}")
+    s.close()
+    print(json.dumps({"vendor": vendor, "product": product,
+                      "revision": revision, "model": model,
+                      "application": app}), flush=True)
+
+elif mode == "fcs":
+    s = connect()
+    results = {}
+    for label, pdu, want in (
+        ("fc0x07", bytes([0x07]), b"\x87\x01"),
+        ("fc0x0b", bytes([0x0B]), b"\x8b\x01"),
+        ("fc0x11", bytes([0x11]), b"\x91\x01"),
+        ("fc0x16", bytes([0x16]) + struct.pack(">HHH", 0, 0xFFFF, 0),
+         b"\x96\x01"),
+    ):
+        resp = request(s, pdu)
+        if resp != want:
+            fail(f"{label}: expected {want.hex()}, got {resp.hex() if resp else None}")
+        results[label] = resp.hex()
+    echo = bytes([0x08]) + struct.pack(">HH", 0x0000, 0xBEEF)
+    resp = request(s, echo)
+    if resp != echo:
+        fail(f"FC08/0000 echo mismatch: {resp.hex() if resp else None}")
+    results["fc0x08_echo"] = resp.hex()
+    resp = request(s, bytes([4]) + struct.pack(">HH", 0, 0))
+    if resp != b"\x84\x03":
+        fail(f"FC4 quantity 0 should be 0x03, got {resp.hex() if resp else None}")
+    results["fc4_q0"] = resp.hex()
+    resp = request(s, bytes([4]) + struct.pack(">HH", 0, 126))
+    if resp != b"\x84\x03":
+        fail(f"FC4 quantity 126 should be 0x03, got {resp.hex() if resp else None}")
+    results["fc4_q126"] = resp.hex()
+    resp = request(s, bytes([3]) + struct.pack(">HH", 60000, 2))
+    if resp != b"\x83\x02":
+        fail(f"out-of-range read should be 0x02, got {resp.hex() if resp else None}")
+    results["fc3_oob"] = resp.hex()
+    overlong = bytes([16]) + struct.pack(">HHB", 0, 124, 248) + b"\x00" * 248
+    resp = request(s, overlong)
+    if resp != b"\x90\x03":
+        fail(f"FC16 qty 124 should be 0x03, got {resp.hex() if resp else None}")
+    results["fc16_q124"] = resp.hex()
+    s.close()
+    print(json.dumps(results), flush=True)
+
+elif mode == "unit":
+    ignored = int(args[0])
+    s = connect()
+    resp = request(s, fcread(), unit=ignored, timeout=0.6)
+    if resp is not None:
+        fail(f"unit {ignored} should be silently dropped, got {resp.hex()}")
+    resp = request(s, fcread(), unit=1)
+    if resp is None or resp[0] != 4 or resp[1] != 4:
+        fail(f"unit 1 response missing after dropped unit {ignored}: {resp!r}")
+    s.close()
+    print(json.dumps({"ignored": ignored, "unit1": resp.hex()}), flush=True)
+
+elif mode == "clients":
+    socks = []
+    for i in range(8):
+        s = connect()
+        resp = request(s, fcread(), tid=i + 1)
+        if resp is None or resp[0] != 4 or resp[1] != 4:
+            fail(f"connection {i + 1} did not answer: {resp!r}")
+        socks.append(s)
+    ninth = connect()
+    try:
+        ninth.settimeout(1.0)
+        ninth.sendall(mbap(fcread(), tid=99))
+        data = ninth.recv(64)
+        closed = data == b""
+    except (socket.timeout, TimeoutError):
+        closed = False
+    except OSError:  # reset/aborted/broken pipe: the PLC closed the connection
+        closed = True
+    ninth.close()
+    for s in socks:
+        s.close()
+    if not closed:
+        fail("connection #9 was not closed by the PLC")
+    print(json.dumps({"open": 8, "ninth": "closed"}), flush=True)
+
+else:
+    fail(f"unknown mode {mode}")
+'''
+
+
 def syslog_drop_matches(source_ip: str, dpt: str = "161") -> list[str]:
     result = docker("exec", f"clab-ot-anom-{NTP_SERVER}", "sh", "-c",
                     "cat /var/log/ot-syslog.log 2>/dev/null || true", check=False)
@@ -197,6 +384,23 @@ def probe(source: str, mode: str, target: str, tid: int = 0, value: int = 250) -
         return json.loads(result.stdout.strip())
     except json.JSONDecodeError as exc:
         raise CheckFailure(f"invalid probe output: {result.stdout!r}") from exc
+
+
+def plc_probe(mode: str, source: str, target: str, *args: str) -> dict:
+    """Run one PLC wire-behaviour probe script from the source container."""
+    result = subprocess.run(
+        ["docker", "exec", "-i", f"clab-ot-anom-{source}", "python3", "-",
+         mode, ot_ip(target), *args],
+        cwd=LAB, text=True, input=PLC_PROBE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if result.returncode:
+        raise CheckFailure(result.stderr.strip() or result.stdout.strip()
+                           or f"PLC probe {mode} exited {result.returncode}")
+    try:
+        return json.loads(result.stdout.strip().splitlines()[-1])
+    except (json.JSONDecodeError, IndexError) as exc:
+        raise CheckFailure(f"invalid PLC probe output: {result.stdout!r}") from exc
 
 
 def transaction_id() -> int:
@@ -256,6 +460,49 @@ def rejected_write() -> str:
     if result.returncode:
         raise CheckFailure(f"exception was returned but plc-01 lacks log line {expected!r}")
     return "historian-1 -> plc-01 returned FC6 exception 0x01 and logged the rejection"
+
+
+def plc_device_id(plc: str = "plc-01") -> str:
+    suffix = plc.rsplit("-", 1)[-1]
+    product = f"OAN-PLC-{suffix}"
+    result = plc_probe("device", "scada-1", plc, DEVICE_VENDOR, product,
+                       DEVICE_REVISION, DEVICE_MODEL, DEVICE_APP_NAME)
+    return (f"{plc} 2B/0E basic+regular objects, conformity 0x81, "
+            f"product={result['product']} rev={result['revision']}, no pymodbus")
+
+
+def plc_function_codes(plc: str = "plc-01") -> str:
+    # op-1 is a permitted writer, so the over-long FC16 reaches the quantity
+    # check (0x03) instead of the write-policy rejection (0x01).
+    result = plc_probe("fcs", "op-1", plc)
+    return (f"{plc}: FC 0x07/0x0B/0x11/0x16 -> 0x01, FC 0x08/0000 echo, "
+            f"FC 0x04 q0/q126 & FC16 q124 -> 0x03, out-of-range read -> 0x02 "
+            f"({', '.join(f'{k}={v}' for k, v in result.items())})")
+
+
+def plc_unit_filter(plc: str = "plc-01") -> str:
+    result = plc_probe("unit", "scada-1", plc, "2")
+    expected = f"ignored unit id 2 from {ot_ip('scada-1')}"
+    log = docker("exec", f"clab-ot-anom-{plc}", "grep", "-F", expected,
+                 "/tmp/modbus-server.log", check=False)
+    if log.returncode:
+        raise CheckFailure(f"unit 2 was dropped but {plc} lacks log line {expected!r}")
+    return (f"{plc} silently dropped unit 2 (connection stayed open for unit 1) "
+            f"and logged {expected!r}")
+
+
+def plc_connection_limit(plc: str = "plc-01") -> str:
+    # Settle: earlier probes close their sockets, the count decrements async.
+    time.sleep(0.4)
+    result = plc_probe("clients", "scada-1", plc)
+    expected = (f"refused connection from {ot_ip('scada-1')}, "
+                f"{result['open']} clients connected")
+    log = docker("exec", f"clab-ot-anom-{plc}", "grep", "-F", expected,
+                 "/tmp/modbus-server.log", check=False)
+    if log.returncode:
+        raise CheckFailure(f"connection #9 closed but {plc} lacks log line {expected!r}")
+    return (f"{plc} accepted 8 simultaneous clients, closed connection #9 "
+            f"and logged {expected!r}")
 
 
 def mgmt_refused() -> str:
@@ -447,6 +694,10 @@ def main() -> int:
         check(f"PLC trust list refuses {source} -> {plc}",
               lambda source=source, plc=plc: refused(source, plc))
     check("PLC write policy", rejected_write)
+    check("PLC device identification (0x2B/0x0E)", plc_device_id)
+    check("PLC function-code set and exceptions", plc_function_codes)
+    check("PLC unit-id filter", plc_unit_filter)
+    check("PLC connection limit (8 clients)", plc_connection_limit)
     check("P0 management-plane isolation", mgmt_refused)
     check("sensor exactly-once inter-zone visibility", sensor_once)
 

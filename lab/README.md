@@ -116,7 +116,12 @@ Since there is no NAT, Zeek retains the real supervisory (`172.31.101.x`) and
 operator (`172.31.102.x`) addresses. A flow blocked by `ot-fw` appears only as
 a half-open TCP/SYN attempt, not as a successful Modbus exchange; a PLC-refused
 connection likewise yields no Modbus response, while a write-policy rejection
-is visible as a Modbus exception. Zeek also loads the standard `conn`, `ntp`,
+is visible as a Modbus exception. During `just recon` the sensor's icsnpp
+Modbus analyzer dissects the `0x2B` probe as `ENCAP_INTERFACE_TRANSPORT`
+with `mei_type` Read Device Identification and the exceptions with
+`exception_code` (`ILLEGAL_FUNCTION`, `ILLEGAL_DATA_ADDRESS`,
+`ILLEGAL_DATA_VALUE`), so `featurize.py --zeek` turns the recon window into
+raised `n_except` / `n_other_fc`. Zeek also loads the standard `conn`, `ntp`,
 `snmp` and `syslog` analyzers, so `ntp.log`, `snmp.log`, `syslog.log` and
 UDP/ICMP `conn.log` entries grow alongside `modbus_detailed.log`;
 `modbus_detailed.log` keeps its exact icsnpp record shape (non-Modbus frames
@@ -138,7 +143,7 @@ own PATH and checks the binary's setuid bit itself (the dev shell's
 
 | Nodes | What they run |
 |---|---|
-| `plc-01`…`plc-10` | `modbus/server.py`: pymodbus Modbus/TCP slave (unit id 1, bound to the node's OT address — never reachable on mgmt) + a heated-loop process simulation with hysteresis thermostat. Each PLC gets its own profile (flags set by the generator's `exec` lines, which also auto-start the sims at deploy), plus the query-only NTP client. |
+| `plc-01`…`plc-10` | `modbus/server.py`: Modbus/TCP PLC (unit id 1 only — other unit ids silently dropped, bound to the node's OT address, never reachable on mgmt, spec-correct function-code set and exceptions, `0x2B/0x0E` device identification, max 8 simultaneous clients, 120 s idle timeout, ~5 ms scan-cycle response delay) + a heated-loop process simulation with hysteresis thermostat. Each PLC gets its own profile (flags set by the generator's `exec` lines, which also auto-start the sims at deploy), plus the query-only NTP client. |
 | `hmi-1`, `hmi-2` | line HMIs (`modbus/master.py`): fixed-period scan loops, 2 s / 3 s, one fleet half each, plus NTP client. |
 | `scada-1` | site SCADA (`modbus/master.py`): slower 5 s scan over **all** PLCs, checks setpoints more often. Also site time server (`chronyd -x`), syslog collector (`/var/log/ot-syslog.log`), SNMPv2c NMS poller and ICMP reachability monitor. |
 | `historian-1` | logging poller (`modbus/master.py`): slowest sweep (30 s), FC4 only — never reads setpoints, plus NTP client. |
@@ -167,6 +172,43 @@ copies of the same conversation (see `PLCS` in `gen_topology.py`). Examples:
 | `ir[1]`  | heater output state, 0/1                  | read-only |
 | `hr[0]`  | setpoint SP, tenths of °C (default per profile) | read/write |
 
+### PLC wire behaviour (Modbus/TCP)
+
+Every PLC answers like a real Modbus/TCP device, not a generic pymodbus
+slave (all implemented in `modbus/server.py`, flags passed by the generator):
+
+| Request | Response |
+|---|---|
+| FC 01, 02, 03, 04 reads; FC 05, 06, 15, 16 writes | normal data access; quantity violations `0x03`, bad/straddling addresses `0x02`; writes additionally follow the op-console writer policy (`0x01` from trusted non-operators) |
+| FC 08 sub-function `0x0000` (Return Query Data) | echoes the request data (the common TCP scan "ping") |
+| FC 08 any other sub-function | exception **0x01**, connection stays open |
+| FC 0x2B / MEI 0x0E (Read Device Identification) | device identification, see below |
+| FC 07 Read Exception Status, `0x0B` Get Comm Event Counter, `0x0C` Get Comm Event Log, `0x11` (decimal 17) Report Server ID, `0x16` (decimal 22) Mask Write Register, `0x17` (decimal 23) Read/Write Multiple Registers, `0x18` (decimal 24) Read FIFO Queue | exception **0x01** (serial-line-only per the Messaging Implementation Guide; the PLC does not offer them) |
+| any unknown function code (e.g. `0x5A`) | exception **0x01**, connection stays open |
+| malformed MBAP/PDU, protocol id ≠ 0, wrong length or truncated frame | connection closed and logged, server keeps running |
+
+**Device identification** (`0x2B`/`0x0E`, conformity level **0x81**, stream +
+individual access, objects from the generator's device-identity constants):
+VendorName `Ot-Anom Labs`, ProductCode `OAN-PLC-<nn>` (derived from the PLC
+name, e.g. `plc-01` → `OAN-PLC-01`), MajorMinorRevision `1.4.2` (basic objects
+`00`–`02`), ModelName `Heated Loop Controller` and UserApplicationName
+`Heated Loop Controller` (regular objects `05`, `06`). Read codes: `01` basic,
+`02` regular, `03` extended (served at the device's conformity), `04` one
+specific object (unknown object → `0x02`); an illegal read code → `0x03`.
+The string `pymodbus` never appears in any response.
+
+**Device limits** (generator flags on every PLC exec line): only **unit id 1**
+is answered — other unit ids get no response, the connection stays open and
+`ignored unit id <n> from <ip>` is logged; at most **8 simultaneous
+connections** (`--max-clients 8`) — trusted connection #9 is closed right
+after accept and `refused connection from <ip>, 8 clients connected` is
+logged; connections idle for **120 s** (`--idle-timeout 120`) are closed with
+`closed idle connection from <ip>`; every response is delayed by **5 ms ±2 ms
+jitter** (`--response-delay 5`) for scan-cycle-style latency. Untrusted
+peers are still closed immediately, and the write policy is unchanged.
+`modbus/server.py` bare (no flags) remains unrestricted: every peer trusted,
+no unit filter, no connection limit, no idle timeout, no response delay.
+
 ### Node image
 
 `just up` builds `ot-anom-node:latest` from `node.Dockerfile` when missing or
@@ -189,11 +231,12 @@ with `just sensor-build`.
 | `just hello` | smoke test **every PLC**: operator FC6 setpoint write + FC4/FC3 read-back via `op-1` |
 | `just run [secs=30]` | start all 4 pollers for `secs`, then show excerpts across the fleet |
 | `just sp [tenths=250] [plc=plc-01] [op=op-1]` | operator writes the setpoint, e.g. `just sp 300 plc-07 op-2` |
-| `just policy-check` | live full allow matrix + representative inter-zone drops/counters + PLC refusals and write exception 0x01 + P0 management isolation + sensor exactly-once + NTP/SNMP allow/deny + firewall-drop syslog + switch link-up syslog checks; non-zero on any failure |
+| `just recon [plc=plc-01] [src=scada-1]` | live raw-frame Modbus scanner from `src`: `0x2B` device-id probe, FC 0x07/0x0B/0x11/0x16/0x17/0x18, FC 08 echo/sub-function, unit-id sweep (0, 1, 2, 255), out-of-range read and over-long write (from a non-writer source such as the default `scada-1` the over-long write shows the write-policy exception 0x01, from `op-1`/`op-2` the quantity check 0x03; FC 0x04 quantity 126 shows 0x03 on every source); prints what came back and exits non-zero on any mismatch |
+| `just policy-check` | live full allow matrix + representative inter-zone drops/counters + PLC refusals, write exception 0x01 and PLC wire behaviour (device id without `pymodbus`, FC set exceptions, FC08 echo, unit-id drop, 0x03/0x02 cases, connection #9 refused) + P0 management isolation + sensor exactly-once + NTP/SNMP allow/deny + firewall-drop syslog + switch link-up syslog checks; non-zero on any failure |
 | `just fw-log` | show live nftables rules/counters and recent `OT_FW_DROP` lines forwarded into `scada-1`'s syslog |
 | `just capture [secs=30]` | tcpdump all `eth1` traffic on **all** PLCs plus non-Modbus `scada-1` OT traffic (deduplicated against PLC captures) + run the pollers + one blocked SNMP probe to exercise firewall-drop syslog → mixed pcaps in `data/capture-<ts>/`, merged fleet view `data/capture-<ts>.pcap`, and a copy of the sensor's `modbus_detailed.log` |
 | `just down` | tear down |
-| `just check` | run all offline selftests (generator, simulator, featurizer incl. `--zeek`, detectors, live sensor detector replay/escalation, benchmark) |
+| `just check` | run all offline selftests (generator, PLC server, simulator, featurizer incl. `--zeek`, detectors, live sensor detector replay/escalation, benchmark) |
 | `just topology` | regenerate `clab-ot-anom.clab.yml`, `fw/nftables.conf`, `fw/*.conf` service configs and `switch/setup.sh` from `gen_topology.py` |
 | `just simulate [hours=1] [scenario=normal]` | **offline**: simulate traffic → `data/sim-<scenario>.jsonl` (no lab needed) |
 | `just featurize <events…> [out]` | **offline**: events.jsonl → `windows.csv` |
@@ -208,7 +251,7 @@ with `just sensor-build`.
 | `just detect-replay <log> [inbox]` | push a whole sensor log through the detector at once (offline) |
 | `just inject-flood [secs=120] [plc] [op]` | inject an anomaly: unauthorized FC6 setpoint writes every 2 s |
 | `just inbox` | list the incident bundles (detector scores, bundle size) |
-| `just sim-all [hours=0.5]` | **offline**: all 7 scenarios + per-scenario `windows.csv` + feature comparison table |
+| `just sim-all [hours=0.5]` | **offline**: all 8 scenarios + per-scenario `windows.csv` + feature comparison table |
 | `just benchmark [hours-train=12] [hours-normal-eval=4] [recovery-min=60] [seed=42]` | **offline**: continuous 24 h timeline scored by all three detectors → single report `reports/benchmark.md` + 2 figures |
 
 ## Traffic profile = "normal" baseline
@@ -304,6 +347,7 @@ multiple episodes continuously without poller phase resets across boundaries:
 | `rogue-master` | stealthy 5th client polling `plc-01` every 10 s (~6 req/min, no writes) | persistent `n_masters = 5` without writes |
 | `exception-storm` | address/FC recon probes (~4.3/min: invalid register reads + FC8/FC43) | `n_except` ↑, `n_other_fc` ↑ |
 | `timing-drift` | gradual zero-mean HMI jitter ramp (0 → ±1.2 s) + creeping exceptions (mean rate unchanged) | slow drift in `poll_gap_cv` & `n_except` |
+| `recon` | `just recon`-style sweep: one master (`scada-1`) probes every PLC in turn for ~3 s, repeating across the episode (2B/0E device id, FC 0x07/0x0B/0x11/0x16/0x17/0x18, FC 08 echo/other, unit-id sweep 0/1/2/255, out-of-range read, over-long write, unknown FC) | `n_except` ↑, `n_other_fc` ↑ |
 
 ### Passive sensor (Zeek + icsnpp-modbus) and the live Tier-1 detector
 
@@ -374,7 +418,8 @@ sensor log and a pcap of the same traffic featurize identically
 Both scripts self-test: `python3 lab/simulate.py --selftest`,
 `python3 lab/featurize.py --selftest` (featurize's exercises tshark on a
 hand-crafted capture — run inside the dev shell); `just check` runs all of
-them plus the generator's, the detectors' and the benchmark's.
+them plus the generator's (incl. the PLC behaviour flags on every exec
+line), the PLC server's, the detectors' and the benchmark's.
 
 ### `benchmark.py` & `report.py` — three-way detector comparison
 

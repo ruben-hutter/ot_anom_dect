@@ -579,6 +579,17 @@ def selftest() -> None:
         assert 0.2 < full["poll_gap_mean_s"] < 0.8, full
         assert 2 < full["poll_gap_cv"] < 5, full
 
+        # recon scenario round-trip: same contracts, raised n_except/n_other_fc
+        recon = simulate.generate_events(_random.Random(1), 10 / 60, "recon",
+                                         simulate.DEFAULT_START_TS)
+        rows = build_windows([flag_pairs(e) for e in recon], WINDOW_S)
+        rfull = rows[1]  # rows[0] is the partial head window
+        assert rfull["n_except"] >= 100, rfull
+        assert rfull["n_other_fc"] >= 100, rfull
+        assert set(rfull) == set(HEADER), rfull
+        assert all(rfull[k] is not None for k in
+                   ("n_req", "n_resp", "n_except", "n_other_fc")), rfull
+
         # ---- zeek path: JSON + TSV modbus_detailed.log, and a round trip
         # through the real icsnpp scripts when zeek is on PATH ----
         A, B, PLC = "10.0.0.1", "10.0.0.2", "10.0.0.10"

@@ -24,7 +24,7 @@ topology:
         - ./gen_topology.py:/opt/gen_topology.py:ro
         - ./services:/opt/services:ro
       exec:
-        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.101/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.101 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-01 --bind 172.31.100.101 --trusted 172.31.100.11,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 200 --sp 250 --heat-gain 3 --loss 0.02 --hysteresis 10 --noise 2 --tick 1 --registers 1000 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
+        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.101/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.101 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-01 --bind 172.31.100.101 --trusted 172.31.100.11,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 200 --sp 250 --heat-gain 3 --loss 0.02 --hysteresis 10 --noise 2 --tick 1 --registers 1000 --unit 1 --max-clients 8 --idle-timeout 120 --response-delay 5 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
     # field-zone PLC (generator: PLCS['plc-02'])
     plc-02:
       kind: linux
@@ -34,7 +34,7 @@ topology:
         - ./gen_topology.py:/opt/gen_topology.py:ro
         - ./services:/opt/services:ro
       exec:
-        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.102/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.102 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-02 --bind 172.31.100.102 --trusted 172.31.100.11,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 180 --sp 210 --heat-gain 2 --loss 0.03 --hysteresis 8 --noise 1 --tick 1 --registers 500 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
+        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.102/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.102 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-02 --bind 172.31.100.102 --trusted 172.31.100.11,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 180 --sp 210 --heat-gain 2 --loss 0.03 --hysteresis 8 --noise 1 --tick 1 --registers 500 --unit 1 --max-clients 8 --idle-timeout 120 --response-delay 5 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
     # field-zone PLC (generator: PLCS['plc-03'])
     plc-03:
       kind: linux
@@ -44,7 +44,7 @@ topology:
         - ./gen_topology.py:/opt/gen_topology.py:ro
         - ./services:/opt/services:ro
       exec:
-        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.103/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.103 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-03 --bind 172.31.100.103 --trusted 172.31.100.11,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 320 --sp 300 --heat-gain 4 --loss 0.02 --hysteresis 12 --noise 3 --tick 1 --registers 1000 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
+        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.103/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.103 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-03 --bind 172.31.100.103 --trusted 172.31.100.11,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 320 --sp 300 --heat-gain 4 --loss 0.02 --hysteresis 12 --noise 3 --tick 1 --registers 1000 --unit 1 --max-clients 8 --idle-timeout 120 --response-delay 5 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
     # field-zone PLC (generator: PLCS['plc-04'])
     plc-04:
       kind: linux
@@ -54,7 +54,7 @@ topology:
         - ./gen_topology.py:/opt/gen_topology.py:ro
         - ./services:/opt/services:ro
       exec:
-        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.104/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.104 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-04 --bind 172.31.100.104 --trusted 172.31.100.11,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 220 --sp 280 --heat-gain 3 --loss 0.015 --hysteresis 10 --noise 2 --tick 0.5 --registers 2000 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
+        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.104/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.104 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-04 --bind 172.31.100.104 --trusted 172.31.100.11,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 220 --sp 280 --heat-gain 3 --loss 0.015 --hysteresis 10 --noise 2 --tick 0.5 --registers 2000 --unit 1 --max-clients 8 --idle-timeout 120 --response-delay 5 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
     # field-zone PLC (generator: PLCS['plc-05'])
     plc-05:
       kind: linux
@@ -64,7 +64,7 @@ topology:
         - ./gen_topology.py:/opt/gen_topology.py:ro
         - ./services:/opt/services:ro
       exec:
-        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.105/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.105 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-05 --bind 172.31.100.105 --trusted 172.31.100.11,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 190 --sp 240 --heat-gain 2 --loss 0.03 --hysteresis 6 --noise 1 --tick 1 --registers 500 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
+        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.105/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.105 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-05 --bind 172.31.100.105 --trusted 172.31.100.11,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 190 --sp 240 --heat-gain 2 --loss 0.03 --hysteresis 6 --noise 1 --tick 1 --registers 500 --unit 1 --max-clients 8 --idle-timeout 120 --response-delay 5 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
     # field-zone PLC (generator: PLCS['plc-06'])
     plc-06:
       kind: linux
@@ -74,7 +74,7 @@ topology:
         - ./gen_topology.py:/opt/gen_topology.py:ro
         - ./services:/opt/services:ro
       exec:
-        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.106/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.106 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-06 --bind 172.31.100.106 --trusted 172.31.100.12,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 210 --sp 260 --heat-gain 3 --loss 0.02 --hysteresis 10 --noise 2 --tick 1 --registers 1000 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
+        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.106/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.106 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-06 --bind 172.31.100.106 --trusted 172.31.100.12,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 210 --sp 260 --heat-gain 3 --loss 0.02 --hysteresis 10 --noise 2 --tick 1 --registers 1000 --unit 1 --max-clients 8 --idle-timeout 120 --response-delay 5 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
     # field-zone PLC (generator: PLCS['plc-07'])
     plc-07:
       kind: linux
@@ -84,7 +84,7 @@ topology:
         - ./gen_topology.py:/opt/gen_topology.py:ro
         - ./services:/opt/services:ro
       exec:
-        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.107/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.107 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-07 --bind 172.31.100.107 --trusted 172.31.100.12,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 280 --sp 320 --heat-gain 5 --loss 0.01 --hysteresis 15 --noise 4 --tick 2 --registers 1000 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
+        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.107/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.107 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-07 --bind 172.31.100.107 --trusted 172.31.100.12,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 280 --sp 320 --heat-gain 5 --loss 0.01 --hysteresis 15 --noise 4 --tick 2 --registers 1000 --unit 1 --max-clients 8 --idle-timeout 120 --response-delay 5 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
     # field-zone PLC (generator: PLCS['plc-08'])
     plc-08:
       kind: linux
@@ -94,7 +94,7 @@ topology:
         - ./gen_topology.py:/opt/gen_topology.py:ro
         - ./services:/opt/services:ro
       exec:
-        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.108/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.108 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-08 --bind 172.31.100.108 --trusted 172.31.100.12,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 200 --sp 230 --heat-gain 2 --loss 0.02 --hysteresis 10 --noise 2 --tick 1 --registers 1000 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
+        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.108/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.108 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-08 --bind 172.31.100.108 --trusted 172.31.100.12,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 200 --sp 230 --heat-gain 2 --loss 0.02 --hysteresis 10 --noise 2 --tick 1 --registers 1000 --unit 1 --max-clients 8 --idle-timeout 120 --response-delay 5 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
     # field-zone PLC (generator: PLCS['plc-09'])
     plc-09:
       kind: linux
@@ -104,7 +104,7 @@ topology:
         - ./gen_topology.py:/opt/gen_topology.py:ro
         - ./services:/opt/services:ro
       exec:
-        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.109/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.109 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-09 --bind 172.31.100.109 --trusted 172.31.100.12,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 230 --sp 270 --heat-gain 3 --loss 0.025 --hysteresis 9 --noise 2 --tick 1 --registers 1500 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
+        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.109/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.109 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-09 --bind 172.31.100.109 --trusted 172.31.100.12,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 230 --sp 270 --heat-gain 3 --loss 0.025 --hysteresis 9 --noise 2 --tick 1 --registers 1500 --unit 1 --max-clients 8 --idle-timeout 120 --response-delay 5 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
     # field-zone PLC (generator: PLCS['plc-10'])
     plc-10:
       kind: linux
@@ -114,7 +114,7 @@ topology:
         - ./gen_topology.py:/opt/gen_topology.py:ro
         - ./services:/opt/services:ro
       exec:
-        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.110/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.110 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-10 --bind 172.31.100.110 --trusted 172.31.100.12,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 170 --sp 200 --heat-gain 2 --loss 0.05 --hysteresis 5 --noise 1 --tick 0.5 --registers 400 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
+        - sh -c "echo 1 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6 && ip addr add 172.31.100.110/24 dev eth1 && ip link set eth1 up && echo 0 > /proc/sys/net/ipv4/ip_forward && ip route add 172.31.101.0/24 via 172.31.100.1 dev eth1 && ip route add 172.31.102.0/24 via 172.31.100.1 dev eth1 && (sh /opt/services/start.sh ntp-client 172.31.101.11 172.31.100.110 >/tmp/ntp-client.log 2>&1 &) && (python3 /opt/modbus/server.py --name plc-10 --bind 172.31.100.110 --trusted 172.31.100.12,172.31.101.11,172.31.101.12,172.31.102.31,172.31.102.32 --writers 172.31.102.31,172.31.102.32 --ambient 170 --sp 200 --heat-gain 2 --loss 0.05 --hysteresis 5 --noise 1 --tick 0.5 --registers 400 --unit 1 --max-clients 8 --idle-timeout 120 --response-delay 5 >/tmp/modbus-server.log 2>&1 &) && echo plc-ready"
     # field-zone HMI: every 2s over 5 PLCs (generator: MASTERS['hmi-1'])
     hmi-1:
       kind: linux

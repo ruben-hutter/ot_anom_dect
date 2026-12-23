@@ -39,19 +39,19 @@ Details: [`lab/README.md`](lab/README.md).
 
 | Path | What it is |
 |---|---|
-| `lab/justfile` | lab, sensor and offline pipeline commands (`up`, `hello`, `run`, `sp`, `policy-check`, `fw-log`, `capture`, `sensor-status`, `sensor-logs`, `train-baseline`, `detect`, `inject-flood`, `inbox`, `down`, `topology`, `simulate`, `featurize*`, `benchmark`, `check`) |
+| `lab/justfile` | lab, sensor and offline pipeline commands (`up`, `hello`, `run`, `sp`, `recon`, `policy-check`, `fw-log`, `capture`, `sensor-status`, `sensor-logs`, `train-baseline`, `detect`, `inject-flood`, `inbox`, `down`, `topology`, `simulate`, `featurize*`, `benchmark`, `check`) |
 | `lab/gen_topology.py` | fleet, zones, routes and policy definitions (single source of truth): emits the containerlab topology, generated nftables traffic matrix (Modbus + NTP rule class), service configs and `switch/setup.sh` |
 | `lab/clab-ot-anom.clab.yml` | generated containerlab topology (16 OT devices, VLAN `ot-switch`, stateful `ot-fw`, `sensor`); edit `gen_topology.py`, run `just topology` |
 | `lab/fw/nftables.conf` | generated default-deny inter-zone firewall policy: each master's targets + both operators to all PLCs tcp/502, every OT node → `scada-1` udp/123 NTP, diagnostic ICMP echo, NFLOG-logged drops, no NAT |
 | `lab/fw/*.conf` | generated daemon configs: chrony NTP server allow list, snmpd agents on switch SVI/`ot-fw`, syslog collector target/NFLOG group |
 | `lab/switch/setup.sh` | generated `ot-switch` setup: VLAN bridge `br0`, SVI `br0.101` (`172.31.101.2`), endpoint-ingress + infra-IP-egress SPAN, switch background services |
 | `lab/services/` | background OT chatter scripts bind-mounted into the nodes: query-only NTP client/server, SNMPv2c agent/poller, syslog collector/clients, ICMP monitor |
-| `lab/policy_check.py` | live full-matrix firewall/PLC/P0 checks, NTP/SNMP/syslog checks + exactly-once inter-zone sensor assertion (`just policy-check`) |
+| `lab/policy_check.py` | live full-matrix firewall/PLC/P0 checks, PLC wire-behaviour checks (device id, FC set, unit filter, connection limit), NTP/SNMP/syslog checks + exactly-once inter-zone sensor assertion (`just policy-check`) |
 | `lab/node.Dockerfile` | node image: digest-pinned debian:bookworm-slim + python3-pymodbus + tcpdump + iproute2 + iputils-ping + nftables + chrony + snmpd/snmp → `ot-anom-node:latest` |
 | `lab/sensor.Dockerfile` | sensor image: `zeek/zeek` + vendored `cisagov/icsnpp-modbus` scripts + conn/ntp/snmp/syslog analyzers, JSON logs, sniffing the SPAN port → `ot-anom-sensor:latest` |
 | `lab/icsnpp/` | vendored icsnpp-modbus Zeek scripts (`modbus_detailed.log` etc.; see `PROVENANCE.md`) |
-| `lab/modbus/` | pymodbus scripts bind-mounted into the nodes: `server.py` (PLC + process sim), `master.py` (scan-loop poller), `op.py` (setpoint write) |
-| `lab/simulate.py` | **offline** continuous fleet-shaped traffic simulator → `events.jsonl` (normal + 6 anomaly scenarios, deterministic per `--seed`) |
+| `lab/modbus/` | pymodbus scripts bind-mounted into the nodes: `server.py` (PLC wire behaviour + process sim), `master.py` (scan-loop poller), `op.py` (setpoint write), `recon.py` (raw-frame scanner for `just recon`) |
+| `lab/simulate.py` | **offline** continuous fleet-shaped traffic simulator → `events.jsonl` (normal + 7 anomaly scenarios incl. `recon`, deterministic per `--seed`) |
 | `lab/featurize.py` | featurizer → 60 s `windows.csv` (pinned 13-column schema) from `events.jsonl`, pcaps (host-side `tshark`) and/or the sensor's Zeek `modbus_detailed.log` (`--zeek`) |
 | `lab/sensor/detector.py` | **live Tier-1 sensor daemon**: tails `modbus_detailed.log`, rolling 5-min JSONL buffer, 60 s windows, k-means + EWMA (pre-trained baseline or live warmup), incident bundles (`alert.json` + `modbus_detailed_5min.jsonl.gz`) → `lab/data/tier2-inbox/` |
 | `lab/detect_kmeans.py` | **offline** one-class k-means detector (`window_id,score,alert`) |

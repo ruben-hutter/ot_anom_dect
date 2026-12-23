@@ -48,6 +48,20 @@ INFRA_MACS = {
     "fw_operators": "02:aa:00:00:00:13",
 }
 
+# --- PLC device identity (Modbus 0x2B/0x0E Read Device Identification) ---
+# Vendor/model/application are firmware facts read by modbus/server.py from
+# here (like master.py reads ot_ip); the revision is the fleet-wide constant.
+DEVICE_VENDOR = "Ot-Anom Labs"
+DEVICE_MODEL = "Heated Loop Controller"
+DEVICE_APP_NAME = "Heated Loop Controller"
+DEVICE_REVISION = "1.4.2"
+
+# --- PLC wire behaviour flags (passed on every PLC exec line) ----------------
+PLC_UNIT_ID = 1            # only unit 1 answers; other unit ids are dropped
+PLC_MAX_CLIENTS = 8        # simultaneous connections before refusing
+PLC_IDLE_TIMEOUT = 120     # seconds without a request before closing
+PLC_RESPONSE_DELAY_MS = 5  # scan-cycle style response delay (±2 ms jitter)
+
 # --- PLC process profiles (units: tenths of °C; see modbus/server.py flags) ---
 # Constraint checked by --selftest: ambient + heat_gain/loss (max attainable PV)
 # must exceed sp + hysteresis, else the heater never cycles.
@@ -268,6 +282,9 @@ def server_cmd(name: str) -> str:
         f" --heat-gain {p['heat_gain']:g} --loss {p['loss']:g}"
         f" --hysteresis {p['hysteresis']} --noise {p['noise']}"
         f" --tick {p['tick']:g} --registers {p['registers']}"
+        f" --unit {PLC_UNIT_ID} --max-clients {PLC_MAX_CLIENTS}"
+        f" --idle-timeout {PLC_IDLE_TIMEOUT}"
+        f" --response-delay {PLC_RESPONSE_DELAY_MS}"
     )
     return " && ".join([
         ot_node_cmd(name),
@@ -749,6 +766,11 @@ def selftest() -> int:
               and writers is not None and writers.group(1).split(",") == plc_writer_ips()
               and set(plc_trusted_ips(plc)) == {ot_ip(m) for m in trusted_masters(plc)} | set(plc_writer_ips()),
               f"{plc} trust list = its masters + ops; writers = ops")
+        check(f" --unit {PLC_UNIT_ID} " in cmd
+              and f" --max-clients {PLC_MAX_CLIENTS} " in cmd
+              and f" --idle-timeout {PLC_IDLE_TIMEOUT} " in cmd
+              and f" --response-delay {PLC_RESPONSE_DELAY_MS}" in cmd,
+              f"{plc} exec line carries unit/max-clients/idle-timeout/response-delay")
 
     check(yaml.count("    - endpoints:") == len(OT_DEVICES) + len(ZONES) + 1,
           "topology wires 16 endpoints + 3 ot-fw interfaces + sensor (20 links)")
