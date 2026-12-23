@@ -266,9 +266,10 @@ def _zeek_row_to_event(row: dict) -> dict | None:
     fc = None
     func = val("func")
     if func is not None:
-        fc = ZEEK_FUNC_CODES.get(func, None) if not func.isdigit() else int(func)
-        if fc is None and func.startswith("unknown-"):
-            fc = to_int(func.split("-", 1)[1])
+        base_func = func[:-10] if func.endswith("_EXCEPTION") else func
+        fc = ZEEK_FUNC_CODES.get(base_func, None) if not base_func.isdigit() else int(base_func)
+        if fc is None and base_func.startswith("unknown-"):
+            fc = to_int(base_func.split("-", 1)[1])
     addr = to_int(val("address"))
     count = to_int(val("quantity"))
     values = None
@@ -283,9 +284,15 @@ def _zeek_row_to_event(row: dict) -> dict | None:
                 values = [int(x) for x in v.split(",") if x.lstrip("-").isdigit()]
             break
     exception = val("exception_code") is not None
-    matched = val("matched")
+    raw_matched = val("matched")
+    matched = None if raw_matched is None else (
+        raw_matched if isinstance(raw_matched, bool)
+        else str(raw_matched).upper() in ("T", "TRUE", "1")
+    )
     _req = True  # a detailed row implies a request was seen (or orphaned resp)
-    _resp = matched is not False and not (values is None and exception)
+    # Match --events and --pcap: an exception IS a response from the PLC;
+    # unmatched requests flushed on connection close (matched=False/'F') have no response.
+    _resp = (matched is True) or (matched is None and values is not None) or exception
     return {
         "ts": float(row["ts"]), "src": src, "dst": dst,
         "unit_id": to_int(val("unit")),
@@ -603,10 +610,21 @@ def selftest() -> None:
         assert all(e["src"] == A and e["dst"] == PLC for e in parsed)
         rows = build_windows(parsed, WINDOW_S)
         r = rows[0]
-        assert (r["n_req"], r["n_resp"], r["n_except"]) == (3, 2, 1), r
+        # Exception response counts as both a response and an exception (parity with --events/--pcap).
+        assert (r["n_req"], r["n_resp"], r["n_except"]) == (3, 3, 1), r
         assert (r["n_read_fc"], r["n_write_fc"], r["n_unique_write_addr"]) == (2, 1, 1), r
 
-        # TSV variant: same records in classic Zeek writer format
+        # Unmatched *_EXCEPTION row (no matched field, _EXCEPTION func suffix) still maps fc & _resp=True.
+        unmatched_exc = _zeek_row_to_event({
+            "ts": t0 + 16.5, "uid": "C2", "id.orig_h": B, "id.orig_p": 40001,
+            "id.resp_h": PLC, "id.resp_p": 502, "tid": 4, "unit": 1,
+            "func": "WRITE_SINGLE_REGISTER_EXCEPTION",
+            "exception_code": "ILLEGAL_FUNCTION",
+        })
+        assert unmatched_exc is not None and unmatched_exc["fc"] == 6, unmatched_exc
+        assert unmatched_exc["exception"] is True and unmatched_exc["_resp"] is True, unmatched_exc
+
+        # TSV variant: same records plus an unmatched request (matched='F' -> _resp=False)
         tsv = ("#separator\\x09\n#set_separator\t,\n#empty_field\t(empty)\n"
                "#unset_field\t-\n#path\tmodbus_detailed\n"
                "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\t"
@@ -618,10 +636,13 @@ def selftest() -> None:
                             "READ_INPUT_REGISTERS", "0", "2", "-", "213,1", "-", "T"]) + "\n"
         tsv += "\t".join([f"{t0 + 12.5}", "C1", A, "40000", PLC, "502", "2", "1",
                             "WRITE_SINGLE_REGISTER", "0", "1", "260", "260", "-", "T"]) + "\n"
+        tsv += "\t".join([f"{t0 + 15.5}", "C1", A, "40000", PLC, "502", "3", "1",
+                            "READ_HOLDING_REGISTERS", "0", "1", "-", "-", "-", "F"]) + "\n"
         tpath = str(Path(td) / "modbus_detailed.tsv.log")
         Path(tpath).write_text(tsv)
         tsv_parsed = load_events_zeek([tpath])
-        assert [e["fc"] for e in tsv_parsed] == [4, 6], tsv_parsed
+        assert [e["fc"] for e in tsv_parsed] == [4, 6, 3], tsv_parsed
+        assert [e["_resp"] for e in tsv_parsed] == [True, True, False], tsv_parsed
         assert tsv_parsed[0]["values"] == [213, 1], tsv_parsed
 
         # end-to-end through the REAL vendored icsnpp scripts + zeek, if

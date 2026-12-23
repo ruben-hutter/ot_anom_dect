@@ -204,9 +204,9 @@ def transaction_id() -> int:
     return random.SystemRandom().randint(20000, 65000)
 
 
-def fw_drop_count() -> int:
+def fw_drop_count(chain: str = "forward") -> int:
     result = docker("exec", f"clab-ot-anom-{OT_FW}", "nft", "--json",
-                    "list", "chain", "inet", "ot_zones", "forward")
+                    "list", "chain", "inet", "ot_zones", chain)
     document = json.loads(result.stdout)
     for item in document.get("nftables", []):
         rule = item.get("rule", {})
@@ -219,7 +219,7 @@ def fw_drop_count() -> int:
             counter = expr.get("counter")
             if isinstance(counter, dict) and "packets" in counter:
                 return int(counter["packets"])
-    raise CheckFailure("could not find ot-fw's OT_FW_DROP packet counter")
+    raise CheckFailure(f"could not find ot-fw's OT_FW_DROP packet counter in {chain}")
 
 
 def blocked(source: str, destination: str) -> str:
@@ -307,20 +307,43 @@ def ntp_ok(source: str) -> str:
     return result.stdout.strip()
 
 
-def snmpget_blocked() -> str:
-    before = fw_drop_count()
-    result = docker("exec", f"clab-ot-anom-op-1", "snmpget", "-v2c", "-c", "public",
-                    "-t", "1", "-r", "0", "-On", SWITCH_SVI_IP,
+def snmpget_blocked(source: str = "op-1", target: str = SWITCH_SVI_IP,
+                    chain: str | None = "forward") -> str:
+    before = fw_drop_count(chain) if chain else None
+    result = docker("exec", f"clab-ot-anom-{source}", "snmpget", "-v2c", "-c", "public",
+                    "-t", "1", "-r", "0", "-On", target,
                     "1.3.6.1.2.1.1.3.0", check=False)
     combined = (result.stdout + result.stderr).strip()
     if result.returncode == 0:
-        raise CheckFailure(f"op-1 snmpget to switch SVI unexpectedly succeeded: {combined}")
+        raise CheckFailure(f"{source} snmpget to {target} unexpectedly succeeded: {combined}")
     if "Timeout" not in combined and "No Response" not in combined:
-        raise CheckFailure(f"op-1 snmpget failed for a non-timeout reason: {combined!r}")
-    after = fw_drop_count()
+        raise CheckFailure(f"{source} snmpget failed for a non-timeout reason: {combined!r}")
+    if chain is not None:
+        after = fw_drop_count(chain)
+        if after <= before:
+            raise CheckFailure(f"firewall {chain} drop counter did not increase ({before} -> {after})")
+        return f"timed out; {chain} drop counter {before} -> {after}"
+    return "timed out (rejected by snmpd rocommunity source ACL)"
+
+
+def icmp_allowed(source: str, target_ip: str) -> str:
+    result = docker("exec", f"clab-ot-anom-{source}", "ping", "-n", "-c", "1",
+                    "-W", "1", "-I", ot_ip(source), target_ip, check=False)
+    if result.returncode != 0:
+        raise CheckFailure(f"expected ICMP {source} -> {target_ip} to succeed: {result.stderr or result.stdout}")
+    return f"{source} -> {target_ip} echo reply OK"
+
+
+def icmp_blocked(source: str, target_ip: str, chain: str = "forward") -> str:
+    before = fw_drop_count(chain)
+    result = docker("exec", f"clab-ot-anom-{source}", "ping", "-n", "-c", "1",
+                    "-W", "1", "-I", ot_ip(source), target_ip, check=False)
+    if result.returncode == 0:
+        raise CheckFailure(f"ICMP {source} -> {target_ip} unexpectedly succeeded")
+    after = fw_drop_count(chain)
     if after <= before:
-        raise CheckFailure(f"firewall drop counter did not increase ({before} -> {after})")
-    return f"timed out; drop counter {before} -> {after}"
+        raise CheckFailure(f"firewall {chain} drop counter did not increase ({before} -> {after})")
+    return f"timed out; {chain} drop counter {before} -> {after}"
 
 
 def syslog_switch_link_up() -> str:
@@ -427,12 +450,23 @@ def main() -> int:
     check("P0 management-plane isolation", mgmt_refused)
     check("sensor exactly-once inter-zone visibility", sensor_once)
 
-    # Background OT chatter: NTP allow class, SNMP allow/deny, syslog delivery.
+    # Background OT chatter: NTP allow class, SNMP allow/deny, ICMP scope, syslog delivery.
     check("NTP PLC -> scada-1 succeeds", lambda: ntp_ok("plc-01"))
     check("NTP op-1 -> scada-1 succeeds", lambda: ntp_ok("op-1"))
     check("SNMP scada-1 -> switch SVI succeeds", switch_snmp_allowed)
+    check("SNMP historian-1 -> switch SVI rejected by snmpd source ACL",
+          lambda: snmpget_blocked("historian-1", SWITCH_SVI_IP, chain=None))
+    fw_sup_ip = INFRA_IPS["fw_supervisory"]
     syslog_baseline = len(syslog_drop_matches(ot_ip("op-1"), "161"))
-    check("SNMP op-1 -> switch SVI is dropped by firewall", snmpget_blocked)
+    check("SNMP op-1 -> switch SVI is dropped by firewall forward", snmpget_blocked)
+    check("SNMP op-1 -> ot-fw is dropped by firewall input",
+          lambda: snmpget_blocked("op-1", fw_sup_ip, chain="input"))
+    check("ICMP scada-1 -> plc-01 succeeds", lambda: icmp_allowed("scada-1", ot_ip("plc-01")))
+    check("ICMP scada-1 -> ot-fw succeeds", lambda: icmp_allowed("scada-1", fw_sup_ip))
+    check("ICMP op-1 -> plc-01 is dropped by firewall forward",
+          lambda: icmp_blocked("op-1", ot_ip("plc-01"), chain="forward"))
+    check("ICMP plc-01 -> scada-1 is dropped by firewall forward",
+          lambda: icmp_blocked("plc-01", ot_ip("scada-1"), chain="forward"))
     check("firewall drop appears in scada-1 syslog as local4.warning",
           lambda: syslog_fw_drop(syslog_baseline, ot_ip("op-1"), "161"))
     check("scada-1 syslog has switch link-up lines", syslog_switch_link_up)

@@ -22,8 +22,10 @@ RUN printf '\n@load icsnpp\nredef Modbus_Extended::additional_tcp_ports += {502/
       >> /usr/local/zeek/share/zeek/site/local.zeek
 
 # sensor policy: JSON logs (epoch ts, unset fields omitted), checksum-agnostic
-# (the mirrored copies look offloaded to Zeek), flat in /var/log/zeek.
-RUN printf 'redef LogAscii::use_json = T;\nredef LogAscii::json_timestamps = JSON::TS_EPOCH;\nredef LogAscii::json_include_unset_fields = F;\nredef ignore_checksums = T;\nredef Log::default_logdir = "/var/log/zeek";\n' \
+# (the mirrored copies look offloaded to Zeek), flat in /var/log/zeek, and
+# unbuffered writes on modbus_detailed.log so the live Tier-1 detector never
+# misses end-of-minute events waiting in Zeek's stdio buffer.
+RUN printf 'redef LogAscii::use_json = T;\nredef LogAscii::json_timestamps = JSON::TS_EPOCH;\nredef LogAscii::json_include_unset_fields = F;\nredef ignore_checksums = T;\nredef Log::default_logdir = "/var/log/zeek";\nevent zeek_init() &priority=-5 {\n  Log::set_buf(Modbus_Extended::LOG_DETAILED, F);\n}\n' \
       > /usr/local/zeek/share/zeek/site/sensor-local.zeek && \
     printf '@load ./sensor-local\n' >> /usr/local/zeek/share/zeek/site/local.zeek && \
     mkdir -p /var/log/zeek

@@ -117,17 +117,21 @@ class LogTailer:
     def __init__(self, path: Path):
         self.path = path
         self.offset = 0
+        self.inode: int | None = None
         self.partial = ""
         self.fields: list[str] | None = None
         self.format: str | None = None
 
     def read(self) -> list[tuple[str, dict]]:
         try:
-            size = self.path.stat().st_size
+            st = self.path.stat()
         except FileNotFoundError:
             return []
-        if size < self.offset:            # truncated/rotated: start over
-            self.offset, self.partial, self.fields = 0, "", None
+        size, inode = st.st_size, st.st_ino
+        if size < self.offset or (self.inode is not None and inode != self.inode):
+            # truncated or replaced (inode rotation): start over from byte 0
+            self.offset, self.partial, self.fields, self.format = 0, "", None, None
+        self.inode = inode
         if size == self.offset:
             return []
         with open(self.path, "rb") as fh:
@@ -213,12 +217,31 @@ class KMeansChannel:
         if self.model is None:
             return None
         m = self.model
-        X = pd.DataFrame([row])[m["features"]].apply(pd.to_numeric, errors="coerce")
+        feats = list(m["features"])
+        X = pd.DataFrame([row])[feats].apply(pd.to_numeric, errors="coerce")
         X = X.fillna(m["impute_medians"])
-        d = m["kmeans"].transform(m["scaler"].transform(X)).min(axis=1)[0]
-        return {"score": float(d), "threshold": float(m["threshold"]),
+        z_vec = m["scaler"].transform(X)[0]
+        dists = m["kmeans"].transform(z_vec.reshape(1, -1))[0]
+        nearest = int(np.argmin(dists))
+        d = float(dists[nearest])
+        # Exact additive decomposition of squared distance to nearest centroid.
+        sq_dev = (z_vec - m["kmeans"].cluster_centers_[nearest]) ** 2
+        total_sq = float(sq_dev.sum())
+        order = np.argsort(-sq_dev)[:3]
+        top_features = [
+            {
+                "feature": feats[j],
+                "value": round(float(X.iloc[0, j]), 4),
+                "z": round(float(z_vec[j]), 3),
+                "sq_dist_share": round(float(sq_dev[j] / total_sq), 4) if total_sq > 0 else 0.0,
+            }
+            for j in order
+        ]
+        return {"score": d, "threshold": float(m["threshold"]),
                 "alert": bool(d > m["threshold"]), "k": int(m["kmeans"].n_clusters),
-                "mode": self.mode}
+                "mode": self.mode,
+                "z": {feats[j]: round(float(z_vec[j]), 3) for j in range(len(feats))},
+                "top_features": top_features}
 
 
 class EWMAChannel:
@@ -285,18 +308,21 @@ class EWMAChannel:
                 return None
             self._fit()
         df = pd.DataFrame(self.hist)[self.features].apply(pd.to_numeric, errors="coerce")
-        df = df.fillna(df.mean())
         z, new_alarm = {}, False
         for f in self.features:
             lim = self.limits[f]
+            # Fill undefined features (e.g. poll_gap_cv on a quiet minute) with
+            # the training mean, not the rolling history mean (which may contain anomalies).
+            fill = lim["raw_mu"] if lim["raw_mu"] is not None else lim["mu"]
+            series = df[f].fillna(fill if fill is not None else df[f].mean())
             if lim["mode"] == "invariant":
-                charted = df[f]
+                charted = series
             else:
                 raw_mu, raw_sd = lim["raw_mu"], lim["raw_sd"]
                 if raw_mu is None or raw_sd is None or raw_sd < 1e-9:
-                    clipped = df[f]
+                    clipped = series
                 else:
-                    clipped = df[f].clip(raw_mu - self.winsor * raw_sd, raw_mu + self.winsor * raw_sd)
+                    clipped = series.clip(raw_mu - self.winsor * raw_sd, raw_mu + self.winsor * raw_sd)
                 charted = clipped.ewm(span=self.span, adjust=False).mean()
             dev = float(abs(charted.iloc[-1] - lim["mu"]))
             if lim["mode"] == "invariant":
@@ -332,7 +358,7 @@ class Detector:
 
     def __init__(self, log: Path, inbox: Path, buffer: Path, state: Path,
                  baseline: Path | None = None, warmup: int = 15, cooldown: int = 10,
-                 quiet: bool = False):
+                 grace: float = 5.0, quiet: bool = False):
         self.log, self.inbox, self.buffer, self.state = log, inbox, buffer, state
         self.baseline = baseline
         for d in (inbox, buffer, state):
@@ -346,7 +372,7 @@ class Detector:
             sys.exit(f"detector: another daemon already runs on state dir {self.state}")
         self._lock.write(f"{os.getpid()}\n")
         self._lock.flush()
-        self.cooldown, self.quiet = cooldown, quiet
+        self.cooldown, self.grace, self.quiet = cooldown, max(0.0, grace), quiet
         km_model = baseline / "kmeans.joblib" if baseline else None
         ew_limits = baseline / "ewma.json" if baseline else None
         if baseline and not km_model.exists():
@@ -356,6 +382,7 @@ class Detector:
         self.tail = LogTailer(log)
         self.slices: dict[int, list[str]] = {}        # minute -> raw JSON lines
         self.events: dict[int, list[dict]] = {}
+        self._dirty_slices: set[int] = set()
         self.history: list[dict] = []                 # scored window rows
         self.scored: set[int] = set()
         self.last_minute: int | None = None           # last scored window
@@ -382,9 +409,12 @@ class Detector:
         if st.exists():
             try:
                 s = json.loads(st.read_text())
-                if s.get("log") == str(self.log) and self.log.exists() \
-                        and s.get("offset", 0) <= self.log.stat().st_size:
-                    self.tail.offset = int(s["offset"])
+                if s.get("log") == str(self.log) and self.log.exists():
+                    stat = self.log.stat()
+                    saved_ino = s.get("inode")
+                    if s.get("offset", 0) <= stat.st_size and (saved_ino is None or saved_ino == stat.st_ino):
+                        self.tail.offset = int(s["offset"])
+                        self.tail.inode = stat.st_ino
                 self.suppress_until = s.get("suppress_until")
             except Exception:
                 pass
@@ -411,7 +441,7 @@ class Detector:
         if self.history:
             pd.DataFrame(self.history[-HISTORY_ROWS:]).to_csv(self.state / "windows.csv", index=False)
         (self.state / "state.json").write_text(json.dumps({
-            "log": str(self.log), "offset": self.tail.offset,
+            "log": str(self.log), "offset": self.tail.offset, "inode": self.tail.inode,
             "suppress_until": self.suppress_until, "incidents": self.incidents,
             "updated": time.time()}) + "\n")
 
@@ -422,6 +452,7 @@ class Detector:
             m = int(ev["ts"] // WINDOW_S)
             self.slices.setdefault(m, []).append(raw)
             self.events.setdefault(m, []).append(ev)
+            self._dirty_slices.add(m)
             n += 1
         self._rotate()
         return n
@@ -429,7 +460,7 @@ class Detector:
     def _rotate(self) -> None:
         """Keep the rolling 5-minute buffer: drop slices older than the window
         once their minute has been scored (never before — a catch-up read may
-        deliver many minutes at once)."""
+        deliver many minutes at once). Only dirty minutes are written to disk."""
         if not self.slices:
             return
         newest = max(self.slices)
@@ -438,11 +469,13 @@ class Detector:
             if m < newest - BUFFER_MINUTES and m in self.scored:
                 self.slices.pop(m, None)
                 self.events.pop(m, None)
+                self._dirty_slices.discard(m)
                 p = self._slice_path(m)
                 if p.exists():
                     p.unlink()
-            else:
+            elif m in self._dirty_slices:
                 self._write_slice(m)
+                self._dirty_slices.discard(m)
 
     def _slice_path(self, minute: int) -> Path:
         return self.buffer / (time.strftime("modbus_detailed-%Y%m%d-%H%M.jsonl",
@@ -529,7 +562,8 @@ class Detector:
                        "features": feats},
             "detectors": {
                 "kmeans": km and {"score": round(km["score"], 4), "threshold": round(km["threshold"], 4),
-                                  "alert": km["alert"], "k": km["k"], "mode": km["mode"]},
+                                  "alert": km["alert"], "k": km["k"], "mode": km["mode"],
+                                  "z": km["z"], "top_features": km["top_features"]},
                 "ewma": ew and {"score": ew["score"], "ooc": ew["ooc"], "new_alarm": ew["new_alarm"],
                                 "sigma": ew["sigma"], "span": ew["span"], "mode": ew["mode"],
                                 "z": {f: round(v, 3) for f, v in ew["z"].items()}},
@@ -559,7 +593,7 @@ class Detector:
         self._resume_state = True
         while True:
             self.ingest(self.tail.read())
-            self.complete_until(time.time())
+            self.complete_until(time.time() - self.grace)
             self._save_state()
             if once:
                 return 0
@@ -606,6 +640,10 @@ def selftest() -> None:
         assert 12 <= first["window"]["window_id"] - int(t0 // 60) <= 15, first["window"]
         assert first["detectors"]["kmeans"]["alert"] or first["detectors"]["ewma"]["new_alarm"], first
         assert first["detectors"]["kmeans"]["mode"] == "live-warmup"
+        km_alert = first["detectors"]["kmeans"]
+        assert "z" in km_alert and "top_features" in km_alert and len(km_alert["top_features"]) == 3, km_alert
+        assert any(f["feature"] in ("n_write_fc", "n_unique_write_addr")
+                   for f in km_alert["top_features"]), km_alert["top_features"]
         # bundle holds the raw last 5 minutes of sensor log, JSON lines only
         with gzip.open(bundles[0] / "modbus_detailed_5min.jsonl.gz", "rt") as gz:
             bl = [json.loads(x) for x in gz.read().splitlines() if x.strip()]
@@ -681,6 +719,11 @@ def selftest() -> None:
             fh.write("\n".join(events_to_zeek_log(quiet_normal, random.Random(14))) + "\n")
         with patch.object(time, "time", return_value=t0 + 14 * 60 + 2):
             det3.run(0, once=True)
+        # With default grace=5s, minute 13 is held open at +2s past the boundary
+        # so late-flushed Zeek records are not dropped; +6s closes and scores it.
+        assert det3.incidents == 0 and not det3.history, "grace lag failed to hold minute open at +2s"
+        with patch.object(time, "time", return_value=t0 + 14 * 60 + 6):
+            det3.run(0, once=True)
         assert det3.incidents == 0 and det3.history, "pre-trained EWMA false-alarmed on normal continuation"
         live_flood = simulate.generate_events(random.Random(15), 3 / 60, "write-flood", t0 + 14 * 60)
         with live_log.open("a") as fh:
@@ -688,8 +731,19 @@ def selftest() -> None:
         with patch.object(time, "time", return_value=t0 + 18 * 60):
             det3.run(0, once=True)
         assert det3.incidents >= 1, "fresh live baseline daemon missed new flood traffic"
-        print("[PASS] fresh live pre-trained start: quiet backlog + normal continuation, "
+        print("[PASS] fresh live pre-trained start: quiet backlog + grace lag + normal continuation, "
               "evidence retained, new flood escalated")
+
+        # -- inode rotation: replacing the log with a larger new file resets cleanly
+        rot_log = tmp / "rot.log"
+        rot_log.write_text("\n".join(flood_lines[:5]) + "\n")
+        tailer = LogTailer(rot_log)
+        assert len(tailer.read()) == 5
+        rot_new = tmp / "rot.log.new"
+        rot_new.write_text("\n".join(flood_lines[:12]) + "\n")
+        rot_new.replace(rot_log)
+        assert len(tailer.read()) == 12, "LogTailer missed inode rotation to a larger file"
+        print("[PASS] LogTailer inode rotation -> clean reset on replaced log")
 
         # -- TSV sensor log (Zeek's default writer) parses identically
         tsv = ["#separator \\x09", "#set_separator \t,", "#empty_field \t(empty)", "#unset_field \t-",
@@ -738,6 +792,8 @@ def main(argv=None) -> int:
     ap.add_argument("--warmup", type=int, default=15, help="live-warmup minutes before scoring (default 15)")
     ap.add_argument("--cooldown", type=int, default=10,
                     help="minutes to suppress further bundles after an incident (default 10)")
+    ap.add_argument("--grace", type=float, default=5.0,
+                    help="seconds to wait past a minute boundary before sealing it (default 5)")
     ap.add_argument("--poll", type=float, default=5.0, help="tail poll interval seconds (default 5)")
     ap.add_argument("--replay", action="store_true",
                     help="process the whole --log once (offline) and exit")
@@ -750,7 +806,7 @@ def main(argv=None) -> int:
         return 0
     det = Detector(Path(args.log), Path(args.inbox), Path(args.buffer), Path(args.state),
                    baseline=Path(args.baseline) if args.baseline else None,
-                   warmup=args.warmup, cooldown=args.cooldown, quiet=args.quiet)
+                   warmup=args.warmup, cooldown=args.cooldown, grace=args.grace, quiet=args.quiet)
     if args.replay:
         n = det.replay()
         print(f"detector: replay done, {n} incident bundle(s) -> {det.inbox}")
